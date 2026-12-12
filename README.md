@@ -1,6 +1,6 @@
 # SMCL — Schale Minecraft Launcher
 
-> 用 **Rust + egui** 重写并重新设计前端（Blue Archive 风格）的 Minecraft 启动器。
+> 用 **Rust + egui** 和DeepSeek重写并重新设计前端（Blue Archive 风格）的 Minecraft 启动器。
 > 单一可执行文件、跨平台、无运行时依赖，release 体积约 **8.3 MB**。
 
 原项目是基于 .NET 10 + Avalonia 的框架依赖部署版本（需要用户自备 .NET 运行时）。
