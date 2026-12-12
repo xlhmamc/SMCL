@@ -35,6 +35,38 @@ pub fn galley(
     rect
 }
 
+/// 单行高度（随字体/平台变化，用于自适应行高）。
+pub fn line_height(ui: &Ui, size: f32) -> f32 {
+    ui.painter()
+        .layout_no_wrap("Ag".to_owned(), font(size), INK)
+        .size()
+        .y
+}
+
+/// 单行文本：超宽自动截断并加省略号，绝不换行（避免把行撑高）。
+pub fn ellipsized(
+    ui: &mut Ui,
+    text: &str,
+    size: f32,
+    color: Color32,
+    bold: bool,
+    max_w: f32,
+) -> Rect {
+    let fitted = fit_text(ui, text, size, max_w.max(24.0));
+    let g = ui
+        .painter()
+        .layout_no_wrap(fitted, font(size), color);
+    let desired = Vec2::new(g.size().x.min(max_w.max(24.0)), g.size().y);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let p = ui.painter();
+    if bold {
+        let o = if size >= 18.0 { 0.8 } else { 0.55 };
+        p.galley(rect.left_top() + Vec2::new(o, 0.0), g.clone(), color);
+    }
+    p.galley(rect.left_top(), g, color);
+    rect
+}
+
 pub fn label(ui: &mut Ui, text: &str) -> Rect {
     galley(ui, text, F_BODY, INK, false, f32::INFINITY)
 }

@@ -783,9 +783,11 @@ fn results_panel(app: &mut App, ui: &mut Ui) {
         }
         ui.add_space(6.0);
 
+        // 列表填满剩余高度：矮窗口自动变短，不留溢出
+        let list_h = (ui.available_height() - 26.0).max(150.0);
         ScrollArea::vertical()
             .id_salt("res_results")
-            .max_height(400.0)
+            .max_height(list_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -822,7 +824,13 @@ fn results_panel(app: &mut App, ui: &mut Ui) {
                     let row_w = ui.available_width();
                     let installed = app.browser.installed.contains(&pid);
                     let is_modpack = app.dl_tab == DlTab::Modpack;
-                    let (resp, _) = widgets::list_row(ui, 74.0, false, |ui| {
+                    // 行高按当前字体实际行高计算，避免长简介/大行高字体把作者行挤出卡片
+                    let title_h = widgets::line_height(ui, F_BODY);
+                    let desc_h = widgets::line_height(ui, F_CAPTION);
+                    let meta_h = widgets::line_height(ui, F_CAPTION);
+                    let block_h = title_h + desc_h + meta_h + 4.0;
+                    let row_h = (block_h + 16.0).max(70.0);
+                    let (resp, _) = widgets::list_row(ui, row_h, false, |ui| {
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
                         ui.painter().rect(
                             r,
@@ -841,21 +849,11 @@ fn results_panel(app: &mut App, ui: &mut Ui) {
                         }
                         let _ = icon;
                         ui.add_space(12.0);
-                        let text_w = (row_w - 46.0 - 12.0 - 150.0).max(140.0);
-                        widgets::block(ui, text_w, 56.0, |ui| {
-                            ui.horizontal(|ui| {
-                                widgets::galley(ui, &title, F_BODY, NAVY, true, text_w - 90.0);
-                                if is_modpack {
-                                    widgets::badge(
-                                        ui,
-                                        "整合包",
-                                        Color32::from_rgb(0xff, 0xf3, 0xcf),
-                                        Color32::from_rgb(0x8a, 0x63, 0x0a),
-                                    );
-                                }
-                            });
-                            widgets::galley(ui, &desc, F_CAPTION, MUTED, false, text_w);
-                            widgets::galley(
+                        let text_w = (row_w - 46.0 - 12.0 - 168.0).max(140.0);
+                        widgets::block(ui, text_w, block_h, |ui| {
+                            widgets::ellipsized(ui, &title, F_BODY, NAVY, true, text_w);
+                            widgets::ellipsized(ui, &desc, F_CAPTION, MUTED, false, text_w);
+                            widgets::ellipsized(
                                 ui,
                                 &format!(
                                     "作者 {author}　·　下载 {}{}",
@@ -880,7 +878,17 @@ fn results_panel(app: &mut App, ui: &mut Ui) {
                             ) {
                                 open_detail(app, &pid);
                             }
-                            if installed && !is_modpack && app.dl_tab == DlTab::Mods && app.browser.kind == 0 {
+                            if is_modpack {
+                                widgets::badge(
+                                    ui,
+                                    "整合包",
+                                    Color32::from_rgb(0xff, 0xf3, 0xcf),
+                                    Color32::from_rgb(0x8a, 0x63, 0x0a),
+                                );
+                            } else if installed
+                                && app.dl_tab == DlTab::Mods
+                                && app.browser.kind == 0
+                            {
                                 widgets::badge(
                                     ui,
                                     "已安装",

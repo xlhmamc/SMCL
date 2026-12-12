@@ -690,7 +690,11 @@ fn mod_manager(app: &mut App, ui: &mut Ui) {
                     let row_w = ui.available_width();
                     let name_w = (row_w - 38.0 - 10.0 - 250.0).max(160.0);
                     let update = updates.iter().find(|u| u.path == path).cloned();
-                    let (_, _) = widgets::list_row(ui, 66.0, enabled, |ui| {
+                    let block_h = widgets::line_height(ui, F_SMALL + 0.5)
+                        + widgets::line_height(ui, F_CAPTION)
+                        + 3.0;
+                    let row_h = (block_h + 18.0).max(62.0);
+                    let (_, _) = widgets::list_row(ui, row_h, enabled, |ui| {
                         // 图标
                         let (icon_rect, _) =
                             ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
@@ -734,8 +738,8 @@ fn mod_manager(app: &mut App, ui: &mut Ui) {
                             }
                         }
                         ui.add_space(10.0);
-                        widgets::block(ui, name_w, 38.0, |ui| {
-                            widgets::galley(
+                        widgets::block(ui, name_w, block_h, |ui| {
+                            widgets::ellipsized(
                                 ui,
                                 &file_name,
                                 F_SMALL + 0.5,
@@ -743,7 +747,7 @@ fn mod_manager(app: &mut App, ui: &mut Ui) {
                                 true,
                                 name_w,
                             );
-                            widgets::galley(
+                            widgets::ellipsized(
                                 ui,
                                 &format!(
                                     "{}　·　{}",
@@ -873,9 +877,13 @@ fn resource_section(app: &mut App, ui: &mut Ui, title: &str, folder: &str, is_pa
                 for entry in entries {
                     let row_w = ui.available_width();
                     let name_w = (row_w - 250.0).max(160.0);
-                    let (_, _) = widgets::list_row(ui, 52.0, entry.enabled, |ui| {
-                        widgets::block(ui, name_w, 34.0, |ui| {
-                            widgets::galley(
+                    let block_h = widgets::line_height(ui, F_SMALL + 0.5)
+                        + widgets::line_height(ui, F_CAPTION)
+                        + 3.0;
+                    let row_h = (block_h + 18.0).max(52.0);
+                    let (_, _) = widgets::list_row(ui, row_h, entry.enabled, |ui| {
+                        widgets::block(ui, name_w, block_h, |ui| {
+                            widgets::ellipsized(
                                 ui,
                                 &entry.file_name,
                                 F_SMALL + 0.5,
@@ -883,7 +891,7 @@ fn resource_section(app: &mut App, ui: &mut Ui, title: &str, folder: &str, is_pa
                                 true,
                                 name_w,
                             );
-                            widgets::galley(
+                            widgets::ellipsized(
                                 ui,
                                 &format!(
                                     "{}　·　{}",
@@ -981,7 +989,11 @@ fn world_list(app: &mut App, ui: &mut Ui) {
                 for world in list {
                     let row_w = ui.available_width();
                     let text_w = (row_w - 46.0 - 12.0 - 220.0).max(160.0);
-                    let (_, _) = widgets::list_row(ui, 68.0, false, |ui| {
+                    let block_h = widgets::line_height(ui, F_SMALL + 1.0)
+                        + widgets::line_height(ui, F_CAPTION)
+                        + 3.0;
+                    let row_h = (block_h + 20.0).max(64.0);
+                    let (_, _) = widgets::list_row(ui, row_h, false, |ui| {
                         let (icon_rect, _) =
                             ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
                         ui.painter().rect(
@@ -1011,9 +1023,17 @@ fn world_list(app: &mut App, ui: &mut Ui) {
                             }
                         }
                         ui.add_space(12.0);
-                        widgets::block(ui, text_w, 42.0, |ui| {
+                        widgets::block(ui, text_w, block_h, |ui| {
                             ui.horizontal(|ui| {
-                                widgets::galley(ui, &world.name, F_SMALL + 1.0, NAVY, true, text_w - 60.0);
+                                let name_w = if world.locked { text_w - 70.0 } else { text_w };
+                                widgets::ellipsized(
+                                    ui,
+                                    &world.name,
+                                    F_SMALL + 1.0,
+                                    NAVY,
+                                    true,
+                                    name_w.max(60.0),
+                                );
                                 if world.locked {
                                     widgets::badge(
                                         ui,
@@ -1023,7 +1043,7 @@ fn world_list(app: &mut App, ui: &mut Ui) {
                                     );
                                 }
                             });
-                            widgets::galley(
+                            widgets::ellipsized(
                                 ui,
                                 &format!(
                                     "{}　·　{}　·　{}　·　{}",
