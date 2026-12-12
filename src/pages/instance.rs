@@ -203,12 +203,34 @@ fn game_config(app: &mut App, ui: &mut Ui) {
 
                     ui.add_space(8.0);
                     widgets::galley(ui, "游戏窗口", F_CAPTION, MUTED_SOFT, false, f32::INFINITY);
+                    // 预设尺寸：快速套用常见分辨率，避免手动输入
+                    ui.horizontal(|ui| {
+                        let presets = [
+                            ("跟随游戏内设置", 0, 0),
+                            ("854×480", 854, 480),
+                            ("1280×720", 1280, 720),
+                            ("1920×1080", 1920, 1080),
+                        ];
+                        for (label, w, h) in presets {
+                            let selected = app.inst.cfg.window_width == w
+                                && app.inst.cfg.window_height == h;
+                            if widgets::chip(ui, label, selected)
+                                && !selected
+                            {
+                                app.inst.cfg.window_width = w;
+                                app.inst.cfg.window_height = h;
+                                save_instance(app);
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         let mut w_str = app.inst.cfg.window_width.to_string();
                         let mut h_str = app.inst.cfg.window_height.to_string();
                         let mut fs = app.inst.cfg.fullscreen;
-                        let r1 = widgets::field_sized(ui, "宽", &mut w_str, "854", 120.0);
-                        let r2 = widgets::field_sized(ui, "高", &mut h_str, "480", 120.0);
+                        // 两个输入框使用固定宽高，保证尺寸与基线一致
+                        let r1 = widgets::field_fixed(ui, "宽", &mut w_str, "854", 120.0, 58.0);
+                        let r2 = widgets::field_fixed(ui, "高", &mut h_str, "480", 120.0, 58.0);
                         if r1.changed() {
                             if let Ok(v) = w_str.trim().parse::<i32>() {
                                 app.inst.cfg.window_width = v.clamp(0, 7680);

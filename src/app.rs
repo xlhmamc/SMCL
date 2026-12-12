@@ -1590,6 +1590,113 @@ impl App {
         }
     }
 
+    /// 拖拽文件到窗口：.mrpack 导入整合包，.jar 放入 mods，.zip 放入资源包。
+    fn handle_drops(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+
+        // 悬停提示：整个窗口覆盖一层半透明提示
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if hovering {
+            let screen = ctx.content_rect();
+            let painter =
+                ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("drop_hint")));
+            painter.rect_filled(screen, egui::CornerRadius::ZERO, alpha(NAVY, 0.25));
+            let box_rect = Rect::from_center_size(screen.center(), Vec2::new(420.0, 120.0));
+            painter.rect(
+                box_rect,
+                egui::CornerRadius::same(R_MD),
+                alpha(Color32::WHITE, 0.95),
+                Stroke::new(2.0, CYAN),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                box_rect.center() - Vec2::new(0.0, 16.0),
+                egui::Align2::CENTER_CENTER,
+                "松开以安装",
+                font(F_TITLE),
+                NAVY,
+            );
+            painter.text(
+                box_rect.center() + Vec2::new(0.0, 18.0),
+                egui::Align2::CENTER_CENTER,
+                ".mrpack 导入整合包　·　.jar 放入 mods　·　.zip 放入 resourcepacks",
+                font(F_CAPTION),
+                MUTED,
+            );
+            ctx.request_repaint();
+        }
+
+        if dropped.is_empty() {
+            return;
+        }
+        let instance = self.selected_version.clone().unwrap_or_default();
+        for path in dropped {
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            match ext.as_str() {
+                "mrpack" => {
+                    self.log(format!("拖入整合包：{}", path.display()));
+                    self.import_modpack(path);
+                }
+                "jar" => {
+                    if instance.is_empty() {
+                        self.toast("请先选择一个实例再拖入模组");
+                        continue;
+                    }
+                    let dir = self.cfg.mods_dir(&instance);
+                    let _ = std::fs::create_dir_all(&dir);
+                    let target = dir.join(path.file_name().unwrap_or_default());
+                    match std::fs::copy(&path, &target) {
+                        Ok(_) => {
+                            self.toast(format!(
+                                "已安装模组：{}",
+                                target.file_name().unwrap_or_default().to_string_lossy()
+                            ));
+                            self.log(format!("拖拽安装模组 → {}", target.display()));
+                            self.refresh_mods();
+                        }
+                        Err(e) => {
+                            self.toast(format!("复制模组失败：{e}"));
+                            self.log_error(format!("拖拽安装失败：{e}"));
+                        }
+                    }
+                }
+                "zip" => {
+                    if instance.is_empty() {
+                        self.toast("请先选择一个实例再拖入资源包");
+                        continue;
+                    }
+                    let dir = self.cfg.game_dir(&instance).join("resourcepacks");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let target = dir.join(path.file_name().unwrap_or_default());
+                    match std::fs::copy(&path, &target) {
+                        Ok(_) => {
+                            self.toast(format!(
+                                "已放入资源包：{}",
+                                target.file_name().unwrap_or_default().to_string_lossy()
+                            ));
+                            self.log(format!("拖拽安装资源包 → {}", target.display()));
+                            self.load_instance_resources();
+                        }
+                        Err(e) => {
+                            self.toast(format!("复制资源包失败：{e}"));
+                            self.log_error(format!("拖拽安装失败：{e}"));
+                        }
+                    }
+                }
+                _ => self.toast("只支持 .mrpack、.jar、.zip"),
+            }
+        }
+    }
+
     // ---------------- 顶栏 ----------------
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {

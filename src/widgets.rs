@@ -537,21 +537,38 @@ pub fn field(ui: &mut Ui, label_text: &str, value: &mut String, hint: &str) -> R
     resp
 }
 
-/// 固定宽度的输入框（用于横向工具条，避免把后续按钮挤出面板）。
-pub fn field_sized(ui: &mut Ui, label_text: &str, value: &mut String, hint: &str, width: f32) -> Response {
-    ui.allocate_ui_with_layout(
-        Vec2::new(width, 0.0),
-        Layout::left_to_right(Align::Center),
+/// 固定宽度的输入框：宽度与高度都由调用方约束，保证同行多个输入框尺寸一致。
+pub fn field_sized(
+    ui: &mut Ui,
+    label_text: &str,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+) -> Response {
+    field_fixed(ui, label_text, value, hint, width, 58.0)
+}
+
+/// 指定宽高的输入框（height 含标签）。
+pub fn field_fixed(
+    ui: &mut Ui,
+    label_text: &str,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+    height: f32,
+) -> Response {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let mut out: Option<Response> = None;
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::top_down(Align::LEFT)),
         |ui| {
-            ui.set_max_width(width);
-            ui.vertical(|ui| {
-                ui.set_max_width(width);
-                field(ui, label_text, value, hint)
-            })
-            .inner
+            ui.set_width(width);
+            out = Some(field(ui, label_text, value, hint));
         },
-    )
-    .inner
+    );
+    out.unwrap_or_else(|| ui.allocate_response(Vec2::ZERO, Sense::hover()))
 }
 
 /// 行内竖直内容块：按给定高度在行内垂直居中（避免文本块被行高裁切）。

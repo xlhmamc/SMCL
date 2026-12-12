@@ -856,7 +856,7 @@ fn results_panel(app: &mut App, ui: &mut Ui) {
                             widgets::ellipsized(
                                 ui,
                                 &format!(
-                                    "作者 {author}　·　下载 {}{}",
+                                    "作者 {author}　·　下载量 {}{}",
                                     human_count(downloads),
                                     if is_modpack { "　·　安装后创建新实例" } else { "" }
                                 ),

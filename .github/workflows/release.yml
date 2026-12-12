@@ -1,0 +1,111 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            label: linux-x86_64
+            artifact: smcl-linux-x86_64
+          - os: windows-latest
+            label: windows-x86_64
+            artifact: smcl-windows-x86_64
+          - os: macos-14
+            label: macos-aarch64
+            artifact: smcl-macos-aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (Linux / macOS)
+        if: runner.os != 'Windows'
+        run: cargo build --release --locked
+
+      - name: Build (Windows, static CRT)
+        if: runner.os == 'Windows'
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked
+
+      - name: Package (Linux / macOS)
+        if: runner.os != 'Windows'
+        run: |
+          cd target/release
+          tar -czf "$GITHUB_WORKSPACE/${{ matrix.artifact }}.tar.gz" smcl
+          sha256sum "$GITHUB_WORKSPACE/${{ matrix.artifact }}.tar.gz" > "$GITHUB_WORKSPACE/${{ matrix.artifact }}.tar.gz.sha256"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path target/release/smcl.exe -DestinationPath "$env:GITHUB_WORKSPACE/${{ matrix.artifact }}.zip"
+          Get-FileHash "$env:GITHUB_WORKSPACE/${{ matrix.artifact }}.zip" -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  ${{ matrix.artifact }}.zip" } |
+            Out-File -Encoding ascii "$env:GITHUB_WORKSPACE/${{ matrix.artifact }}.zip.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            ${{ matrix.artifact }}.tar.gz
+            ${{ matrix.artifact }}.zip
+            ${{ matrix.artifact }}.tar.gz.sha256
+            ${{ matrix.artifact }}.zip.sha256
+          if-no-files-found: ignore
+
+  publish:
+    name: publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: List assets
+        run: ls -lh dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          body: |
+            SMCL — Schale Minecraft Launcher（Rust + egui 重写版，Blue Archive 风格界面）
+
+            ## 下载
+            | 平台 | 文件 | 说明 |
+            | --- | --- | --- |
+            | Linux x86_64 | `smcl-linux-x86_64.tar.gz` | 需要 glibc 2.35+（Ubuntu 22.04 / Arch / Fedora 等），X11 与 Wayland 均可 |
+            | Windows x86_64 | `smcl-windows-x86_64.zip` | 已静态链接 CRT，解压即用 |
+            | macOS Apple Silicon | `smcl-macos-aarch64.tar.gz` | M 系列芯片；Intel Mac 请自行 `cargo build --release` |
+
+            每个包都附带 `.sha256` 校验文件。首次运行会自动生成 `config.json`（与可执行文件同目录），
+            并把日志写入 `logs/forge-install.log`、`smcl-latest.log`。
+
+            ## 使用前提
+            - 启动器自带 Java 下载（Adoptium Temurin），也可使用系统或其它启动器已有的 Java；
+            - 游戏本体通过「下载 → Minecraft」安装，或「下载 → 整合包」一键导入 `.mrpack`；
+            - 正版 Microsoft 登录尚未接入，支持离线账户与 LittleSkin 外置登录。
