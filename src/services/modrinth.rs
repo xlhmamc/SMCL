@@ -69,7 +69,7 @@ pub struct SearchPage {
 }
 
 pub fn search(query: &str, mc_version: &str, loader: &str, offset: i32, limit: i32) -> Result<SearchPage, String> {
-    search_sorted(query, mc_version, loader, offset, limit, 0)
+    search_typed(query, mc_version, loader, offset, limit, 0, "mod")
 }
 
 /// `sort`: 0=下载量 1=最近更新（Modrinth index 参数）。
@@ -81,13 +81,34 @@ pub fn search_sorted(
     limit: i32,
     sort: usize,
 ) -> Result<SearchPage, String> {
-    let facets = if loader.eq_ignore_ascii_case("vanilla") {
-        format!("[[\"versions:{mc_version}\"]]")
-    } else {
-        format!(
-            "[[\"versions:{mc_version}\"],[\"categories:{}\"]]",
-            loader.to_lowercase()
-        )
+    search_typed(query, mc_version, loader, offset, limit, sort, "mod")
+}
+
+/// 带资源类型（mod / resourcepack / shader）的搜索。
+#[allow(clippy::too_many_arguments)]
+pub fn search_typed(
+    query: &str,
+    mc_version: &str,
+    loader: &str,
+    offset: i32,
+    limit: i32,
+    sort: usize,
+    project_type: &str,
+) -> Result<SearchPage, String> {
+    let facets = match project_type {
+        "resourcepack" | "shader" => {
+            format!("[[\"project_type:{project_type}\"],[\"versions:{mc_version}\"]]")
+        }
+        _ => {
+            if loader.eq_ignore_ascii_case("vanilla") {
+                format!("[[\"project_type:mod\"],[\"versions:{mc_version}\"]]")
+            } else {
+                format!(
+                    "[[\"project_type:mod\"],[\"versions:{mc_version}\"],[\"categories:{}\"]]",
+                    loader.to_lowercase()
+                )
+            }
+        }
     };
     let index = if sort == 1 { "updated" } else { "downloads" };
     let query_part = format!(

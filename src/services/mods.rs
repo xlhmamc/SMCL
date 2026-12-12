@@ -316,6 +316,11 @@ fn download_candidate(version: &modrinth::ModVersion) -> Result<Vec<u8>, String>
     Err(last)
 }
 
+/// 下载单个版本文件（供资源包/光影使用，带大小与 SHA1 校验）。
+pub fn download_version_file(version: &modrinth::ModVersion) -> Result<Vec<u8>, String> {
+    download_candidate(version)
+}
+
 fn write_mod(
     data: &[u8],
     version: &modrinth::ModVersion,

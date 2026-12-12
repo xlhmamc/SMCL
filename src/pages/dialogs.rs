@@ -358,6 +358,33 @@ fn confirm(app: &mut App, ctx: &egui::Context, title: String, text: String, acti
                 app.log("账户已删除");
                 app.toast("账户已删除");
             }
+            ConfirmAction::DeleteWorld(path) => {
+                let dir = crate::services::worlds::WorldInfo {
+                    dir: path.clone(),
+                    folder: path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    name: String::new(),
+                    game_mode: String::new(),
+                    version: String::new(),
+                    last_played: None,
+                    size: 0,
+                    icon: None,
+                    locked: false,
+                };
+                match crate::services::worlds::delete(&dir) {
+                    Ok(()) => {
+                        app.log("存档已删除");
+                        app.toast("存档已删除");
+                        app.load_worlds();
+                    }
+                    Err(e) => {
+                        app.toast(format!("删除失败：{e}"));
+                        app.log_error(format!("删除存档失败：{e}"));
+                    }
+                }
+            }
             ConfirmAction::DeleteMod(path) => {
                 let name = path
                     .file_name()
@@ -534,7 +561,11 @@ fn mod_detail(app: &mut App, ctx: &egui::Context) {
                     if installing {
                         "安装中..."
                     } else {
-                        "安装到实例"
+                        match app.browser.kind {
+                            1 => "安装到资源包",
+                            2 => "安装到光影",
+                            _ => "安装到实例",
+                        }
                     },
                     BtnKind::Accent,
                 )

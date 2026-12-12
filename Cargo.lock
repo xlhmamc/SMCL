@@ -2267,6 +2267,7 @@ version = "0.2.0"
 dependencies = [
  "chrono",
  "eframe",
+ "flate2",
  "image",
  "md5",
  "rustls",

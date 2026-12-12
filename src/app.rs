@@ -96,6 +96,7 @@ pub struct LoginForm {
 pub enum ConfirmAction {
     DeleteAccount(String),
     DeleteMod(PathBuf),
+    DeleteWorld(std::path::PathBuf),
 }
 
 pub enum Dialog {
@@ -151,6 +152,8 @@ impl Default for Docker {
 }
 
 pub struct Browser {
+    /// 资源类型：0=模组 1=资源包 2=光影
+    pub kind: usize,
     /// 排序：0=下载量 1=最近更新
     pub sort: usize,
     /// 当前实例已安装的 Modrinth 项目 id
@@ -169,6 +172,7 @@ pub struct Browser {
 impl Default for Browser {
     fn default() -> Self {
         Self {
+            kind: 0,
             sort: 0,
             installed: std::collections::HashSet::new(),
             auto_started: false,
@@ -195,12 +199,25 @@ impl Default for PacksState {
 
 pub struct InstanceState {
     pub name: String,
-    pub tab: usize, // 0=游戏配置 1=模组管理
+    pub tab: usize, // 0=游戏配置 1=模组管理 2=存档 3=诊断
     pub cfg: config::InstanceConfig,
     pub mods: Vec<ModRow>,
     pub compat: CompatReport,
     pub status: String,
     pub status_error: bool,
+    /// 存档列表
+    pub worlds: Vec<crate::services::worlds::WorldInfo>,
+    pub worlds_loaded: bool,
+    /// 完整性检查结果
+    pub integrity: Option<crate::services::integrity::CheckReport>,
+    pub integrity_busy: bool,
+    /// 可更新的模组
+    pub updates: Vec<crate::services::updates::ModUpdate>,
+    pub updates_checked: bool,
+    pub updates_busy: bool,
+    /// 崩溃诊断
+    pub crash: Option<crate::services::crash::CrashAnalysis>,
+    pub crash_checked: bool,
 }
 
 impl Default for InstanceState {
@@ -213,6 +230,15 @@ impl Default for InstanceState {
             compat: CompatReport::default(),
             status: String::new(),
             status_error: false,
+            worlds: Vec::new(),
+            worlds_loaded: false,
+            integrity: None,
+            integrity_busy: false,
+            updates: Vec::new(),
+            updates_checked: false,
+            updates_busy: false,
+            crash: None,
+            crash_checked: false,
         }
     }
 }
@@ -249,6 +275,12 @@ pub enum Event {
     GameExit(i32),
     Toast(String),
     Launched(std::sync::Arc<std::sync::Mutex<std::process::Child>>, u32),
+    Worlds(Vec<crate::services::worlds::WorldInfo>),
+    Integrity(crate::services::integrity::CheckReport),
+    IntegrityRepaired(Result<usize, String>),
+    ModUpdates(Result<Vec<crate::services::updates::ModUpdate>, String>),
+    ModUpdated(Result<String, String>),
+    Crash(Option<crate::services::crash::CrashAnalysis>),
     LoginOk(String, String, String, String),
     LoginFailed(String),
 }
@@ -300,6 +332,8 @@ pub struct App {
     pub log_cache: Option<(usize, String, bool, i32, std::sync::Arc<egui::Galley>)>,
     /// 游戏开始时间（本地时间秒），用于运行计时
     pub run_started: Option<f64>,
+    /// 首帧检查窗口是否超出显示器（记住的尺寸可能来自更大的屏幕）
+    pub size_checked: bool,
 }
 
 impl App {
@@ -350,6 +384,7 @@ impl App {
             log_follow: true,
             log_cache: None,
             run_started: None,
+            size_checked: false,
         };
 
         app.log_line(LogLine::launcher("Okaerinasai, Sensei!"));
@@ -591,6 +626,189 @@ impl App {
         });
     }
 
+    /// 扫描存档（后台线程）。
+    pub fn load_worlds(&mut self) {
+        let name = self.inst.name.clone();
+        if name.is_empty() {
+            return;
+        }
+        let saves = self.cfg.game_dir(&name).join("saves");
+        let tx = self.tx.clone();
+        self.inst.worlds_loaded = false;
+        std::thread::spawn(move || {
+            let list = crate::services::worlds::list(&saves);
+            crate::app::emit(&tx, Event::Worlds(list));
+        });
+    }
+
+    /// 实例完整性检查（后台线程）。
+    pub fn check_integrity(&mut self) {
+        let name = self.inst.name.clone();
+        if name.is_empty() || self.inst.integrity_busy {
+            return;
+        }
+        let root = PathBuf::from(&self.cfg.minecraft_root);
+        let source = self.cfg.download_source_index;
+        let tx = self.tx.clone();
+        self.inst.integrity_busy = true;
+        self.inst.integrity = None;
+        self.log(format!("开始检查实例 {name} 的完整性..."));
+        std::thread::spawn(move || {
+            let report = crate::services::integrity::check(&root, &name, source);
+            crate::app::emit(&tx, Event::Integrity(report));
+        });
+    }
+
+    /// 修复完整性检查发现的问题。
+    pub fn repair_integrity(&mut self) {
+        let Some(report) = self.inst.integrity.clone() else {
+            return;
+        };
+        if report.missing.is_empty() || self.inst.integrity_busy {
+            return;
+        }
+        let source = self.cfg.download_source_index;
+        let threads = self.cfg.threads();
+        let tx = self.tx.clone();
+        let progress: crate::services::download::ProgressFn = {
+            let tx = tx.clone();
+            Arc::new(move |done, total, text: &str| {
+                crate::app::emit(&tx, Event::Progress(done, total, text.to_owned()));
+            })
+        };
+        let log: crate::services::download::LogFn = {
+            let tx = tx.clone();
+            Arc::new(move |message: &str, level: LogLevel| {
+                crate::app::emit(
+                    &tx,
+                    Event::Log(LogLine::new(
+                        message.to_owned(),
+                        "@.launcher.integrity",
+                        level,
+                        false,
+                    )),
+                );
+            })
+        };
+        self.inst.integrity_busy = true;
+        self.busy = true;
+        std::thread::spawn(move || {
+            let failures = crate::services::integrity::repair(
+                &report,
+                source,
+                threads,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                progress,
+                log,
+            );
+            let total = report.missing.len();
+            let result = if failures.is_empty() {
+                Ok(total)
+            } else {
+                Err(format!("{} / {total} 个文件失败", failures.len()))
+            };
+            crate::app::emit(&tx, Event::IntegrityRepaired(result));
+        });
+    }
+
+    /// 模组更新检查。
+    pub fn check_mod_updates(&mut self) {
+        let name = self.inst.name.clone();
+        if name.is_empty() || self.inst.updates_busy {
+            return;
+        }
+        let mods_dir = self.cfg.mods_dir(&name);
+        let mc = crate::services::system::base_version_of(&self.cfg.minecraft_root, &name)
+            .unwrap_or_else(|| name.clone());
+        let loader = {
+            let lower = name.to_lowercase();
+            if lower.contains("forge") {
+                "forge"
+            } else if lower.contains("quilt") {
+                "quilt"
+            } else if lower.contains("fabric") {
+                "fabric"
+            } else {
+                "vanilla"
+            }
+        };
+        let tx = self.tx.clone();
+        self.inst.updates_busy = true;
+        self.log("正在检查模组更新（Modrinth 版本比对）...");
+        std::thread::spawn(move || {
+            let result = crate::services::updates::check(&mods_dir, &mc, loader);
+            crate::app::emit(&tx, Event::ModUpdates(result));
+        });
+    }
+
+    /// 应用单个模组更新。
+    pub fn apply_mod_update(&mut self, update: crate::services::updates::ModUpdate) {
+        if self.inst.updates_busy {
+            return;
+        }
+        let mods_dir = self.cfg.mods_dir(&self.inst.name);
+        let tx = self.tx.clone();
+        self.inst.updates_busy = true;
+        self.busy = true;
+        self.log(format!(
+            "更新模组 {}：{} → {}",
+            update.file_name, update.current_version, update.latest_version
+        ));
+        std::thread::spawn(move || {
+            let result = crate::services::updates::apply(&update, &mods_dir)
+                .map(|p| format!("已更新：{}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+            crate::app::emit(&tx, Event::ModUpdated(result));
+        });
+    }
+
+    /// 依次应用所有可更新模组（串行下载，避免相互覆盖）。
+    pub fn apply_all_updates(&mut self) {
+        if self.inst.updates_busy || self.inst.updates.is_empty() {
+            return;
+        }
+        let mods_dir = self.cfg.mods_dir(&self.inst.name);
+        let list = self.inst.updates.clone();
+        let tx = self.tx.clone();
+        self.inst.updates_busy = true;
+        self.busy = true;
+        self.log(format!("开始批量更新 {} 个模组...", list.len()));
+        std::thread::spawn(move || {
+            let mut ok = 0usize;
+            let mut failures = Vec::new();
+            for update in &list {
+                match crate::services::updates::apply(update, &mods_dir) {
+                    Ok(_) => ok += 1,
+                    Err(e) => failures.push(format!("{}: {e}", update.file_name)),
+                }
+            }
+            let result = if failures.is_empty() {
+                Ok(format!("已更新 {ok} 个模组"))
+            } else {
+                Err(format!(
+                    "成功 {ok} 个，失败 {} 个（{}）",
+                    failures.len(),
+                    failures.first().cloned().unwrap_or_default()
+                ))
+            };
+            crate::app::emit(&tx, Event::ModUpdated(result));
+        });
+    }
+
+    /// 诊断最近的崩溃/日志。
+    pub fn analyze_crash(&mut self) {
+        let name = self.inst.name.clone();
+        if name.is_empty() {
+            return;
+        }
+        let game_dir = self.cfg.game_dir(&name);
+        let tx = self.tx.clone();
+        self.log("正在分析最近的崩溃报告与日志...");
+        std::thread::spawn(move || {
+            let analysis = crate::services::crash::analyze(&game_dir);
+            crate::app::emit(&tx, Event::Crash(analysis));
+        });
+    }
+
     pub fn load_resource_packs(&mut self) {
         let name = self.inst.name.clone();
         let dir = self.cfg.game_dir(&name).join("resourcepacks");
@@ -767,8 +985,13 @@ impl App {
                                     hit,
                                 })
                                 .collect();
+                            let noun = match self.browser.kind {
+                                1 => "资源包",
+                                2 => "光影",
+                                _ => "模组",
+                            };
                             self.browser.status = format!(
-                                "共 {} 个模组，第 {}/{} 页",
+                                "共 {} 个{noun}，第 {}/{} 页",
                                 self.browser.total, self.browser.page, self.browser.pages
                             );
                             // 逐个拉取图标
@@ -885,6 +1108,103 @@ impl App {
                             false,
                         ));
                     }
+                }
+                Event::Worlds(list) => {
+                    // 存档图标随列表一起解码为纹理
+                    for w in &list {
+                        if let Some(icon) = &w.icon {
+                            self.ensure_icon(ctx, &format!("world:{}", w.folder), icon);
+                        }
+                    }
+                    self.log(format!("存档扫描完成：{} 个世界", list.len()));
+                    self.inst.worlds = list;
+                    self.inst.worlds_loaded = true;
+                }
+                Event::Integrity(report) => {
+                    self.inst.integrity_busy = false;
+                    if report.is_ok() {
+                        self.log(format!(
+                            "完整性检查通过：已核对 {} 个文件",
+                            report.checked
+                        ));
+                        self.toast("完整性检查通过");
+                    } else {
+                        self.log(format!(
+                            "完整性检查发现 {} 个缺失文件",
+                            report.missing.len()
+                        ));
+                        for note in &report.notes {
+                            self.log_line(LogLine::new(
+                                note.clone(),
+                                "@.launcher.integrity",
+                                LogLevel::Warn,
+                                false,
+                            ));
+                        }
+                    }
+                    self.inst.integrity = Some(report);
+                }
+                Event::IntegrityRepaired(result) => {
+                    self.busy = false;
+                    self.inst.integrity_busy = false;
+                    match result {
+                        Ok(n) => {
+                            self.toast(format!("已修复 {n} 个文件"));
+                            self.log(format!("完整性修复完成：写入 {n} 个文件"));
+                        }
+                        Err(e) => {
+                            self.log_error(format!("完整性修复失败：{e}"));
+                            self.toast("修复失败，详见日志");
+                        }
+                    }
+                }
+                Event::ModUpdates(result) => {
+                    self.inst.updates_busy = false;
+                    self.inst.updates_checked = true;
+                    match result {
+                        Ok(list) => {
+                            if list.is_empty() {
+                                self.toast("所有模组均为最新");
+                                self.log("模组更新检查完成：没有可更新的模组");
+                            } else {
+                                self.toast(format!("发现 {} 个可更新的模组", list.len()));
+                                self.log(format!("模组更新检查完成：{} 个可更新", list.len()));
+                            }
+                            self.inst.updates = list;
+                        }
+                        Err(e) => {
+                            self.log_error(format!("检查模组更新失败：{e}"));
+                            self.toast("检查更新失败（网络或 API 限流）");
+                        }
+                    }
+                }
+                Event::ModUpdated(result) => {
+                    self.busy = false;
+                    self.inst.updates_busy = false;
+                    match result {
+                        Ok(msg) => {
+                            self.toast(msg.clone());
+                            self.log(msg);
+                            self.refresh_mods();
+                            // 更新后重新检查，刷新剩余可更新项
+                            self.check_mod_updates();
+                        }
+                        Err(e) => {
+                            self.log_error(format!("更新模组失败：{e}"));
+                            self.toast("更新失败，详见日志");
+                        }
+                    }
+                }
+                Event::Crash(analysis) => {
+                    self.inst.crash_checked = true;
+                    if let Some(a) = &analysis {
+                        self.log(format!(
+                            "崩溃诊断：{} 条命中（来源 {}）",
+                            a.findings.len(),
+                            a.source
+                        ));
+                    }
+                    self.inst.crash = analysis;
                 }
                 Event::Toast(msg) => self.toast(msg),
                 Event::LoginOk(username, uuid, token, server) => {
@@ -1231,6 +1551,24 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
         crate::theme::REDUCE_MOTION.store(self.cfg.reduce_motion, std::sync::atomic::Ordering::Relaxed);
+
+        if !self.size_checked {
+            self.size_checked = true;
+            if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
+                let cur = ctx.input(|i| i.content_rect().size());
+                if cur.x > monitor.x || cur.y > monitor.y {
+                    let target = Vec2::new(
+                        cur.x.min((monitor.x - 40.0).max(940.0)),
+                        cur.y.min((monitor.y - 80.0).max(600.0)),
+                    );
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+                    self.log(format!(
+                        "记住的窗口尺寸 {:.0}×{:.0} 超出当前显示器，已调整为 {:.0}×{:.0}",
+                        cur.x, cur.y, target.x, target.y
+                    ));
+                }
+            }
+        }
 
         // 记住窗口尺寸（去抖：仅尺寸变化且指针已抬起时写入）
         let screen = ctx.input(|i| i.content_rect().size());

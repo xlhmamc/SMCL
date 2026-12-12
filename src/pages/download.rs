@@ -571,7 +571,12 @@ fn mod_browser(app: &mut App, ui: &mut Ui) {
             ui.add_space(8.0);
             let mut query = app.browser.query.clone();
             let search_w = (full - 210.0 - 60.0 - 84.0 - 84.0 - 60.0).max(160.0);
-            let resp = widgets::field_sized(ui, "", &mut query, "搜索模组（支持中英文）", search_w);
+            let hint = match app.browser.kind {
+                1 => "搜索资源包（支持中英文）",
+                2 => "搜索光影（支持中英文）",
+                _ => "搜索模组（支持中英文）",
+            };
+            let resp = widgets::field_sized(ui, "", &mut query, hint, search_w);
             if resp.changed() {
                 app.browser.query = query;
             }
@@ -611,8 +616,15 @@ fn mod_browser(app: &mut App, ui: &mut Ui) {
         let pages = app.browser.pages;
         let page = app.browser.page;
         let mut sort = app.browser.sort;
-        if widgets::segmented(ui, &["下载量", "最近更新"], &mut sort, 170.0) {
+        if widgets::segmented(ui, "mod_sort", &["下载量", "最近更新"], &mut sort, 170.0) {
             app.browser.sort = sort;
+            search_mods_page(app, 1);
+        }
+        ui.add_space(6.0);
+        let mut kind = app.browser.kind;
+        if widgets::segmented(ui, "mod_kind", &["模组", "资源包", "光影"], &mut kind, 252.0) {
+            app.browser.kind = kind;
+            app.browser.hits.clear();
             search_mods_page(app, 1);
         }
         ui.add_space(6.0);
@@ -727,7 +739,7 @@ fn mod_browser(app: &mut App, ui: &mut Ui) {
                             {
                                 open_detail(app, &pid);
                             }
-                            if installed {
+                            if installed && app.browser.kind == 0 {
                                 widgets::badge(
                                     ui,
                                     "已安装",
@@ -800,7 +812,12 @@ fn search_mods_page(app: &mut App, page: i32) {
         return;
     };
     let loader = loader_of(&instance);
-    if loader == "vanilla" {
+    let project_type = match app.browser.kind {
+        1 => "resourcepack",
+        2 => "shader",
+        _ => "mod",
+    };
+    if loader == "vanilla" && project_type == "mod" {
         app.browser.status = "当前实例是原版，无法加载模组".to_owned();
         app.browser.hits.clear();
         return;
@@ -810,12 +827,13 @@ fn search_mods_page(app: &mut App, page: i32) {
     let query = app.browser.query.clone();
     let sort = app.browser.sort;
     let offset = (page - 1) * 20;
+    let _ = project_type;
     app.browser.loading = true;
     app.browser.page = page;
     app.browser.status = format!("正在获取第 {page} 页...");
     let tx = app.tx.clone();
     std::thread::spawn(move || {
-        let result = modrinth::search_sorted(&query, &mc, loader, offset, 20, sort)
+        let result = modrinth::search_typed(&query, &mc, loader, offset, 20, sort, project_type)
             .map(|p| (p.hits, p.total));
         crate::app::emit(&tx, Event::Search(result));
     });
@@ -889,7 +907,12 @@ pub fn install_selected_mod(app: &mut App) {
         return;
     };
     let loader = loader_of(&instance);
-    let mods_dir = app.cfg.mods_dir(&instance);
+    // 目标目录随资源类型变化：模组 / 资源包 / 光影
+    let (mods_dir, is_mod) = match app.browser.kind {
+        1 => (app.cfg.game_dir(&instance).join("resourcepacks"), false),
+        2 => (app.cfg.game_dir(&instance).join("shaderpacks"), false),
+        _ => (app.cfg.mods_dir(&instance), true),
+    };
     let cfg: LauncherConfig = app.cfg.clone();
     let tx = app.tx.clone();
     app.busy = true;
@@ -923,6 +946,15 @@ pub fn install_selected_mod(app: &mut App) {
         );
         let result = (|| -> Result<String, String> {
             let _ = std::fs::create_dir_all(&mods_dir);
+            if !is_mod {
+                // 资源包 / 光影：单文件直接落盘，不解析依赖
+                (dl.progress)(0, 1, &format!("下载 {}", version.file_name));
+                let data = crate::services::mods::download_version_file(&version)?;
+                let path = mods_dir.join(&version.file_name);
+                std::fs::write(&path, &data).map_err(|e| format!("写入失败: {e}"))?;
+                (dl.progress)(1, 1, &format!("已保存 {}", version.file_name));
+                return Ok(format!("{}（{}）已安装", version.name, version.version_number));
+            }
             // 本地已安装项目，避免重复下载前置
             let mut hashes = Vec::new();
             for entry in mods::list(&mods_dir) {

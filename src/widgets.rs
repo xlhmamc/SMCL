@@ -1606,8 +1606,14 @@ pub fn chip(ui: &mut Ui, text: &str, selected: bool) -> bool {
     resp.clicked()
 }
 
-/// 分段控件（排序/视图等 2–4 项互斥）。返回是否改变。
-pub fn segmented(ui: &mut Ui, labels: &[&str], current: &mut usize, total_w: f32) -> bool {
+/// 分段控件（排序/视图等 2–4 项互斥）。`salt` 用于区分同页多个分段控件。
+pub fn segmented(
+    ui: &mut Ui,
+    salt: &str,
+    labels: &[&str],
+    current: &mut usize,
+    total_w: f32,
+) -> bool {
     let h = 30.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
     let p = ui.painter();
@@ -1626,7 +1632,7 @@ pub fn segmented(ui: &mut Ui, labels: &[&str], current: &mut usize, total_w: f32
             Vec2::new(seg_w, rect.height()),
         );
         let resp = ui
-            .interact(seg, Id::new(("ba_seg", ui.id(), i)), Sense::click())
+            .interact(seg, Id::new(("ba_seg", ui.id(), salt, i)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         if *current == i {
             p.rect(

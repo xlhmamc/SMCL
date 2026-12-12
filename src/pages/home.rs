@@ -356,7 +356,16 @@ fn checklist(app: &mut App, ui: &mut Ui) {
             "未选择游戏账户".to_owned()
         },
         hint: if has_account {
-            "离线 UUID 按 v3 规则生成".to_owned()
+            if app
+                .cfg
+                .selected_account()
+                .map(|a| a.is_offline())
+                .unwrap_or(true)
+            {
+                "离线 UUID 按 v3 规则生成".to_owned()
+            } else {
+                "外置登录：Yggdrasil 认证令牌".to_owned()
+            }
         } else {
             "添加离线账户即可启动".to_owned()
         },

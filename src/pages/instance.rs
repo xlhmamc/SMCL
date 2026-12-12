@@ -1,11 +1,13 @@
-//! 实例页：实例配置（内存/JVM/游戏参数）与模组管理。
+//! 实例页：游戏配置、模组管理（含更新）、存档、崩溃诊断、实例维护。
 
-use eframe::egui::{self, Align, Color32, Layout, Rect, ScrollArea, Sense, Ui, Vec2};
+use std::path::PathBuf;
+
+use eframe::egui::{self, Align, Color32, Layout, Rect, ScrollArea, Sense, Stroke, Ui, Vec2};
 
 use crate::app::{App, ConfirmAction, Dialog};
-use crate::services::{config, mods, system};
+use crate::services::{config, launch, mods, script, system, worlds};
 use crate::theme::*;
-use crate::widgets::{self, Btn, BtnKind};
+use crate::widgets::{self, Btn, BtnKind, Icon};
 
 pub fn ui(app: &mut App, ui: &mut Ui) {
     let instance = app
@@ -54,6 +56,8 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
             if widgets::button(ui, Btn::new("刷新", BtnKind::Primary).h(38.0)) {
                 app.refresh_mods();
                 app.load_resource_packs();
+                app.load_worlds();
+                app.analyze_crash();
                 app.toast("已刷新实例信息");
             }
         });
@@ -61,20 +65,34 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
     ui.add_space(10.0);
 
     let mut tab = app.inst.tab;
-    if widgets::tabs(ui, &["游戏配置", "模组管理"], &mut tab, 116.0) {
+    if widgets::tabs(ui, &["游戏配置", "模组管理", "存档", "诊断"], &mut tab, 104.0) {
         app.inst.tab = tab;
-        if tab == 1 {
-            app.refresh_mods();
+        match tab {
+            1 => app.refresh_mods(),
+            2 => {
+                if !app.inst.worlds_loaded {
+                    app.load_worlds();
+                }
+            }
+            3 => {
+                if !app.inst.crash_checked {
+                    app.analyze_crash();
+                }
+            }
+            _ => {}
         }
     }
     ui.add_space(10.0);
 
-    if app.inst.tab == 0 {
-        game_config(app, ui);
-    } else {
-        mod_manager(app, ui);
+    match app.inst.tab {
+        0 => game_config(app, ui),
+        1 => mod_manager(app, ui),
+        2 => world_list(app, ui),
+        _ => crash_view(app, ui),
     }
 }
+
+// ---------------------------------------------------------------- 游戏配置
 
 fn game_config(app: &mut App, ui: &mut Ui) {
     ScrollArea::vertical()
@@ -142,6 +160,9 @@ fn game_config(app: &mut App, ui: &mut Ui) {
                     }
                 });
             });
+            ui.add_space(10.0);
+
+            maintenance(app, ui);
             ui.add_space(10.0);
 
             widgets::panel(ui, |ui| {
@@ -231,6 +252,11 @@ fn game_config(app: &mut App, ui: &mut Ui) {
                             "日志 logs",
                             app.cfg.game_dir(&app.inst.name).join("logs"),
                         ),
+                        (
+                            "崩溃报告",
+                            app.cfg.game_dir(&app.inst.name).join("crash-reports"),
+                        ),
+                        ("备份 backups", app.cfg.game_dir(&app.inst.name).join("backups")),
                     ];
                     for (label, path) in dirs {
                         if widgets::button(ui, Btn::new(label, BtnKind::Secondary).h(36.0).angle(10.0)) {
@@ -242,32 +268,252 @@ fn game_config(app: &mut App, ui: &mut Ui) {
         });
 }
 
+/// 实例维护：完整性检查/修复 + 导出启动脚本。
+fn maintenance(app: &mut App, ui: &mut Ui) {
+    widgets::panel(ui, |ui| {
+        widgets::panel_header(ui, "实例维护", |ui| {
+            if widgets::button(
+                ui,
+                Btn::new(
+                    if app.inst.integrity_busy {
+                        "检查中..."
+                    } else {
+                        "完整性检查"
+                    },
+                    BtnKind::Primary,
+                )
+                .h(32.0)
+                .small()
+                .enabled(!app.inst.integrity_busy),
+            ) {
+                app.check_integrity();
+            }
+            let can_repair = app
+                .inst
+                .integrity
+                .as_ref()
+                .map(|r| !r.missing.is_empty())
+                .unwrap_or(false)
+                && !app.inst.integrity_busy;
+            if widgets::button(
+                ui,
+                Btn::new("修复缺失", BtnKind::Secondary)
+                    .h(32.0)
+                    .small()
+                    .enabled(can_repair),
+            ) {
+                app.repair_integrity();
+            }
+            if widgets::button(
+                ui,
+                Btn::new("导出启动脚本", BtnKind::Secondary)
+                    .h(32.0)
+                    .small()
+                    .icon(Icon::Download),
+            ) {
+                export_script(app);
+            }
+        });
+        ui.add_space(6.0);
+        widgets::hint_wrapped(
+            ui,
+            "核对客户端 Jar、依赖库、资源索引与资源对象（只读本地，不联网）；缺失项可一键补齐。启动脚本会用当前参数生成 .sh / .bat。",
+        );
+
+        if app.inst.integrity_busy {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                widgets::spinner(ui, 16.0, MUTED);
+                widgets::galley(
+                    ui,
+                    "正在核对本地文件...",
+                    F_CAPTION,
+                    MUTED,
+                    false,
+                    ui.available_width() - 24.0,
+                );
+            });
+            return;
+        }
+
+        let Some(report) = app.inst.integrity.clone() else {
+            return;
+        };
+        ui.add_space(8.0);
+        if report.is_ok() {
+            ui.horizontal(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                widgets::glyph(ui.painter(), icon_rect, Icon::Check, OK_TEXT);
+                widgets::galley(
+                    ui,
+                    &format!("通过：已核对 {} 个文件，未发现缺失", report.checked),
+                    F_SMALL,
+                    OK_TEXT,
+                    true,
+                    ui.available_width() - 24.0,
+                );
+            });
+        } else {
+            let mut line = format!("已核对 {} 个文件，缺失 {}", report.checked, report.missing.len());
+            for (kind, count) in report.summary() {
+                line.push_str(&format!("　·　{kind} {count}"));
+            }
+            widgets::galley(
+                ui,
+                &line,
+                F_SMALL,
+                if report.missing.is_empty() { MUTED } else { DANGER_TEXT },
+                true,
+                ui.available_width(),
+            );
+            for note in &report.notes {
+                widgets::galley(ui, &format!("· {note}"), F_CAPTION, MUTED, false, ui.available_width());
+            }
+            ui.add_space(4.0);
+            ScrollArea::vertical()
+                .id_salt("integrity_list")
+                .max_height(150.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for item in report.missing.iter().take(40) {
+                        ui.horizontal(|ui| {
+                            widgets::badge(ui, item.kind, CHIP_BG, MUTED);
+                            widgets::galley(ui, &item.label, F_CAPTION, INK, false, ui.available_width() - 80.0);
+                        });
+                    }
+                    if report.missing.len() > 40 {
+                        widgets::galley(
+                            ui,
+                            &format!("… 另有 {} 个文件", report.missing.len() - 40),
+                            F_CAPTION,
+                            MUTED_SOFT,
+                            false,
+                            f32::INFINITY,
+                        );
+                    }
+                });
+            app.progress_bar(ui);
+        }
+    });
+}
+
+fn export_script(app: &mut App) {
+    let Some(java) = app.cfg.selected_java_path.clone() else {
+        app.toast("请先选择 Java 运行时");
+        return;
+    };
+    let Some(account) = app.cfg.selected_account().cloned() else {
+        app.toast("请先选择游戏账户");
+        return;
+    };
+    let instance = app.inst.name.clone();
+    let req = launch::LaunchRequest {
+        cfg: app.cfg.clone(),
+        instance_cfg: app.inst.cfg.clone(),
+        account,
+        instance: instance.clone(),
+        java,
+    };
+    let mut lines = Vec::new();
+    match launch::build(req, &mut lines) {
+        Ok(plan) => {
+            let dir = app.cfg.game_dir(&instance);
+            match script::export(&plan, &dir, &instance) {
+                Ok(path) => {
+                    app.toast(format!("已导出：{}", path.file_name().unwrap_or_default().to_string_lossy()));
+                    app.log(format!("启动脚本已导出到 {}", path.display()));
+                }
+                Err(e) => {
+                    app.toast(format!("导出失败：{e}"));
+                    app.log_error(format!("导出启动脚本失败：{e}"));
+                }
+            }
+        }
+        Err(e) => {
+            app.toast(format!("无法生成启动参数：{e}"));
+            app.log_error(format!("导出脚本失败：{e}"));
+        }
+    }
+}
+
 fn save_instance(app: &mut App) {
     // 拖动滑杆时先标记，帧末指针抬起后再落盘，避免每帧写文件
     app.inst_dirty = true;
 }
 
+// ---------------------------------------------------------------- 模组管理
+
 fn mod_manager(app: &mut App, ui: &mut Ui) {
     let mods_dir = app.cfg.mods_dir(&app.inst.name);
     widgets::panel(ui, |ui| {
-        ui.horizontal(|ui| {
-            widgets::galley(
-                ui,
-                &format!("已安装模组（{}）", app.inst.mods.len()),
-                F_HEAD,
-                NAVY,
-                true,
-                f32::INFINITY,
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        widgets::panel_header(
+            ui,
+            &format!("已安装模组（{}）", app.inst.mods.len()),
+            |ui| {
+                if widgets::button(
+                    ui,
+                    Btn::new(
+                        if app.inst.updates_busy {
+                            "检查中..."
+                        } else {
+                            "检查更新"
+                        },
+                        BtnKind::Primary,
+                    )
+                    .h(32.0)
+                    .small()
+                    .icon(Icon::Refresh)
+                    .enabled(!app.inst.updates_busy),
+                ) {
+                    app.check_mod_updates();
+                }
                 if widgets::button(ui, Btn::new("打开 mods", BtnKind::Secondary).h(32.0).small()) {
                     system::open_path(&mods_dir);
                 }
-                if widgets::button(ui, Btn::new("刷新", BtnKind::Ghost).h(32.0).small()) {
+                if widgets::icon_button(ui, Icon::Refresh, BtnKind::Ghost, 32.0) {
                     app.refresh_mods();
                 }
+            },
+        );
+
+        if !app.inst.updates.is_empty() && !app.inst.updates_busy {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                widgets::badge(
+                    ui,
+                    &format!("{} 个可更新", app.inst.updates.len()),
+                    Color32::from_rgb(0xff, 0xf3, 0xcf),
+                    Color32::from_rgb(0x8a, 0x63, 0x0a),
+                );
+                if widgets::button(ui, Btn::new("全部更新", BtnKind::Accent).h(30.0).small()) {
+                    app.apply_all_updates();
+                }
+                widgets::galley(
+                    ui,
+                    "逐条点击右侧「更新」可保留禁用状态",
+                    F_CAPTION,
+                    MUTED_SOFT,
+                    false,
+                    f32::INFINITY,
+                );
             });
-        });
+        }
+        if app.inst.updates_busy {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                widgets::spinner(ui, 14.0, MUTED);
+                widgets::galley(
+                    ui,
+                    "正在与 Modrinth 比对版本...",
+                    F_CAPTION,
+                    MUTED,
+                    false,
+                    ui.available_width() - 22.0,
+                );
+            });
+        }
+
         if !app.inst.status.is_empty() {
             widgets::galley(
                 ui,
@@ -284,7 +530,7 @@ fn mod_manager(app: &mut App, ui: &mut Ui) {
         }
         ui.add_space(6.0);
 
-        let rows: Vec<(String, std::path::PathBuf, bool, u64, String)> = app
+        let rows: Vec<(String, PathBuf, bool, u64, String)> = app
             .inst
             .mods
             .iter()
@@ -298,6 +544,7 @@ fn mod_manager(app: &mut App, ui: &mut Ui) {
                 )
             })
             .collect();
+        let updates = app.inst.updates.clone();
 
         if rows.is_empty() {
             widgets::note(
@@ -309,14 +556,15 @@ fn mod_manager(app: &mut App, ui: &mut Ui) {
 
         ScrollArea::vertical()
             .id_salt("mod_manager_list")
-            .max_height(430.0)
+            .max_height(420.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 for (file_name, path, enabled, size, project_id) in rows {
                     let row_w = ui.available_width();
-                    let name_w = (row_w - 38.0 - 10.0 - 170.0).max(160.0);
-                    let (_, _) = widgets::list_row(ui, 64.0, enabled, |ui| {
+                    let name_w = (row_w - 38.0 - 10.0 - 250.0).max(160.0);
+                    let update = updates.iter().find(|u| u.path == path).cloned();
+                    let (_, _) = widgets::list_row(ui, 66.0, enabled, |ui| {
                         // 图标
                         let (icon_rect, _) =
                             ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
@@ -342,13 +590,12 @@ fn mod_manager(app: &mut App, ui: &mut Ui) {
                                 );
                             }
                             None => {
-                                // 无图标时画一个 BA 风格的小方块占位
                                 let inner = icon_rect.shrink(9.0);
                                 ui.painter().rect(
                                     inner,
                                     egui::CornerRadius::same(2),
                                     Color32::WHITE,
-                                    egui::Stroke::new(1.2, crate::theme::ICON_BLUE),
+                                    egui::Stroke::new(1.2, ICON_BLUE),
                                     egui::StrokeKind::Inside,
                                 );
                                 ui.painter().line_segment(
@@ -356,7 +603,7 @@ fn mod_manager(app: &mut App, ui: &mut Ui) {
                                         egui::Pos2::new(inner.left() + 2.0, inner.center().y),
                                         egui::Pos2::new(inner.right() - 2.0, inner.center().y),
                                     ],
-                                    egui::Stroke::new(1.2, crate::theme::CYAN),
+                                    egui::Stroke::new(1.2, CYAN),
                                 );
                             }
                         }
@@ -412,6 +659,20 @@ fn mod_manager(app: &mut App, ui: &mut Ui) {
                                     }
                                 }
                             }
+                            if let Some(update) = &update {
+                                if widgets::button(
+                                    ui,
+                                    Btn::new("更新", BtnKind::Accent).h(30.0).small(),
+                                ) {
+                                    app.apply_mod_update(update.clone());
+                                }
+                                widgets::badge(
+                                    ui,
+                                    &format!("→ {}", update.latest_version),
+                                    Color32::from_rgb(0xff, 0xf3, 0xcf),
+                                    Color32::from_rgb(0x8a, 0x63, 0x0a),
+                                );
+                            }
                         });
                     });
                     ui.add_space(4.0);
@@ -428,4 +689,333 @@ fn humans(size: u64) -> String {
     } else {
         format!("{size} B")
     }
+}
+
+// ---------------------------------------------------------------- 存档
+
+fn world_list(app: &mut App, ui: &mut Ui) {
+    widgets::panel(ui, |ui| {
+        widgets::panel_header(
+            ui,
+            &format!("存档（{}）", app.inst.worlds.len()),
+            |ui| {
+                if widgets::button(ui, Btn::new("备份全部", BtnKind::Primary).h(32.0).small()) {
+                    backup_all(app);
+                }
+                if widgets::button(ui, Btn::new("打开 saves", BtnKind::Secondary).h(32.0).small()) {
+                    system::open_path(&app.cfg.game_dir(&app.inst.name).join("saves"));
+                }
+                if widgets::icon_button(ui, Icon::Refresh, BtnKind::Ghost, 32.0) {
+                    app.load_worlds();
+                }
+            },
+        );
+        ui.add_space(4.0);
+        if !app.inst.worlds_loaded {
+            ui.horizontal(|ui| {
+                widgets::spinner(ui, 14.0, MUTED);
+                widgets::galley(
+                    ui,
+                    "正在读取存档...",
+                    F_CAPTION,
+                    MUTED,
+                    false,
+                    ui.available_width() - 22.0,
+                );
+            });
+            return;
+        }
+        if app.inst.worlds.is_empty() {
+            widgets::note(
+                ui,
+                "该实例还没有存档。进入游戏创建世界后点击刷新即可在这里备份。",
+            );
+            return;
+        }
+
+        let list = app.inst.worlds.clone();
+        ScrollArea::vertical()
+            .id_salt("world_list")
+            .max_height(430.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for world in list {
+                    let row_w = ui.available_width();
+                    let text_w = (row_w - 46.0 - 12.0 - 220.0).max(160.0);
+                    let (_, _) = widgets::list_row(ui, 68.0, false, |ui| {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                        ui.painter().rect(
+                            icon_rect,
+                            egui::CornerRadius::same(6),
+                            Color32::from_rgb(0xe6, 0xf0, 0xf7),
+                            egui::Stroke::new(1.0, LINE_SOFT),
+                            egui::StrokeKind::Inside,
+                        );
+                        let key = format!("world:{}", world.folder);
+                        match app.texture(&key) {
+                            Some(tex) => {
+                                ui.painter().image(
+                                    tex.id(),
+                                    icon_rect.shrink(1.0),
+                                    Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
+                            None => {
+                                widgets::glyph(
+                                    ui.painter(),
+                                    icon_rect.shrink(12.0),
+                                    Icon::Folder,
+                                    ICON_BLUE,
+                                );
+                            }
+                        }
+                        ui.add_space(12.0);
+                        widgets::block(ui, text_w, 42.0, |ui| {
+                            ui.horizontal(|ui| {
+                                widgets::galley(ui, &world.name, F_SMALL + 1.0, NAVY, true, text_w - 60.0);
+                                if world.locked {
+                                    widgets::badge(
+                                        ui,
+                                        "锁定中",
+                                        Color32::from_rgb(0xff, 0xe8, 0xe8),
+                                        DANGER_TEXT,
+                                    );
+                                }
+                            });
+                            widgets::galley(
+                                ui,
+                                &format!(
+                                    "{}　·　{}　·　{}　·　{}",
+                                    if world.version.is_empty() {
+                                        "未知版本"
+                                    } else {
+                                        &world.version
+                                    },
+                                    world.game_mode,
+                                    worlds::format_last_played(world.last_played),
+                                    worlds::human_size(world.size)
+                                ),
+                                F_CAPTION,
+                                MUTED_SOFT,
+                                false,
+                                text_w,
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::button(ui, Btn::new("删除", BtnKind::White).h(30.0).small()) {
+                                app.confirm_action = Some(ConfirmAction::DeleteWorld(
+                                    world.dir.clone(),
+                                ));
+                                app.dialog = Dialog::Confirm {
+                                    title: "删除存档".to_owned(),
+                                    text: format!(
+                                        "确定删除存档「{}」吗？建议先备份。",
+                                        world.name
+                                    ),
+                                    action: ConfirmAction::DeleteWorld(world.dir.clone()),
+                                };
+                            }
+                            if widgets::button(
+                                ui,
+                                Btn::new("备份", BtnKind::Secondary).h(30.0).small(),
+                            ) {
+                                backup_one(app, world.clone());
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        widgets::hint_wrapped(
+            ui,
+            "备份以 zip 写入实例目录的 backups/，文件名带时间戳，可直接复制到其他实例使用。",
+        );
+    });
+}
+
+fn backup_one(app: &mut App, world: worlds::WorldInfo) {
+    let game_dir = app.cfg.game_dir(&app.inst.name);
+    match worlds::backup(&world, &game_dir) {
+        Ok(path) => {
+            app.toast(format!(
+                "已备份：{}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            app.log(format!("存档备份完成：{}", path.display()));
+        }
+        Err(e) => {
+            app.toast(format!("备份失败：{e}"));
+            app.log_error(format!("存档备份失败：{e}"));
+        }
+    }
+}
+
+fn backup_all(app: &mut App) {
+    let game_dir = app.cfg.game_dir(&app.inst.name);
+    let list = app.inst.worlds.clone();
+    let mut ok = 0;
+    let mut err = 0;
+    for world in &list {
+        match worlds::backup(world, &game_dir) {
+            Ok(path) => {
+                ok += 1;
+                app.log(format!("存档备份完成：{}", path.display()));
+            }
+            Err(e) => {
+                err += 1;
+                app.log_error(format!("备份「{}」失败：{e}", world.name));
+            }
+        }
+    }
+    app.toast(format!("备份完成：成功 {ok} 个，失败 {err} 个"));
+}
+
+// ---------------------------------------------------------------- 诊断
+
+fn crash_view(app: &mut App, ui: &mut Ui) {
+    widgets::panel(ui, |ui| {
+        widgets::panel_header(ui, "崩溃诊断", |ui| {
+            if widgets::button(ui, Btn::new("重新分析", BtnKind::Primary).h(32.0).small()) {
+                app.inst.crash_checked = false;
+                app.analyze_crash();
+            }
+            if widgets::button(ui, Btn::new("打开崩溃报告", BtnKind::Secondary).h(32.0).small()) {
+                system::open_path(&app.cfg.game_dir(&app.inst.name).join("crash-reports"));
+            }
+            if widgets::button(ui, Btn::new("打开日志", BtnKind::Secondary).h(32.0).small()) {
+                system::open_path(&app.cfg.game_dir(&app.inst.name).join("logs"));
+            }
+        });
+        ui.add_space(4.0);
+
+        if !app.inst.crash_checked {
+            ui.horizontal(|ui| {
+                widgets::spinner(ui, 14.0, MUTED);
+                widgets::galley(
+                    ui,
+                    "正在读取最近的崩溃报告...",
+                    F_CAPTION,
+                    MUTED,
+                    false,
+                    ui.available_width() - 22.0,
+                );
+            });
+            return;
+        }
+        let Some(analysis) = app.inst.crash.clone() else {
+            widgets::note(
+                ui,
+                "没有找到崩溃报告或游戏日志。启动一次游戏后再来查看，或直接打开日志目录手动分析。",
+            );
+            return;
+        };
+
+        ui.horizontal(|ui| {
+            widgets::badge(ui, &analysis.modified, CHIP_BG, MUTED);
+            ui.add_space(6.0);
+            widgets::galley(
+                ui,
+                &analysis.source,
+                F_CAPTION,
+                MUTED_SOFT,
+                false,
+                ui.available_width() - 40.0,
+            );
+        });
+        ui.add_space(8.0);
+
+        ScrollArea::vertical()
+            .id_salt("crash_findings")
+            .max_height(420.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for finding in &analysis.findings {
+                    let frame = egui::Frame::new()
+                        .fill(Color32::from_rgb(0xfb, 0xfd, 0xff))
+                        .stroke(Stroke::new(1.0, LINE_SOFT))
+                        .corner_radius(egui::CornerRadius::same(R_SM))
+                        .inner_margin(Vec2::new(12.0, 10.0));
+                    frame.show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            widgets::glyph(
+                                ui.painter(),
+                                icon_rect,
+                                Icon::Info,
+                                Color32::from_rgb(0xa4, 0x76, 0x1a),
+                            );
+                            widgets::galley(ui, &finding.title, F_SMALL + 1.0, NAVY, true, 420.0);
+                        });
+                        ui.add_space(4.0);
+                        widgets::galley(
+                            ui,
+                            &finding.advice,
+                            F_SMALL,
+                            INK,
+                            false,
+                            ui.available_width(),
+                        );
+                        if !finding.evidence.is_empty() {
+                            ui.add_space(6.0);
+                            let code = egui::Frame::new()
+                                .fill(Color32::from_rgb(0xf1, 0xf6, 0xfa))
+                                .corner_radius(egui::CornerRadius::same(3))
+                                .inner_margin(Vec2::new(8.0, 6.0));
+                            code.show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                for line in &finding.evidence {
+                                    widgets::galley(
+                                        ui,
+                                        line,
+                                        F_CAPTION,
+                                        Color32::from_rgb(0x45, 0x53, 0x62),
+                                        false,
+                                        ui.available_width(),
+                                    );
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+                if !analysis.excerpt.is_empty() {
+                    widgets::galley(
+                        ui,
+                        "报告摘录",
+                        F_CAPTION,
+                        MUTED_SOFT,
+                        true,
+                        f32::INFINITY,
+                    );
+                    let code = egui::Frame::new()
+                        .fill(Color32::from_rgb(0xf3, 0xf8, 0xfc))
+                        .stroke(Stroke::new(1.0, LINE_SOFT))
+                        .corner_radius(egui::CornerRadius::same(R_SM))
+                        .inner_margin(Vec2::new(10.0, 8.0));
+                    code.show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for line in &analysis.excerpt {
+                            widgets::galley(
+                                ui,
+                                line,
+                                F_MONO,
+                                Color32::from_rgb(0x45, 0x53, 0x62),
+                                false,
+                                ui.available_width(),
+                            );
+                        }
+                    });
+                }
+            });
+        widgets::hint_wrapped(
+            ui,
+            "诊断基于本地崩溃报告与日志特征匹配，结论仅供参考；完整报告仍在 crash-reports/ 内。",
+        );
+    });
 }

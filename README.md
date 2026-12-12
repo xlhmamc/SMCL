@@ -23,9 +23,13 @@
 | --- | --- |
 | ![下载](docs/screenshots/download.png) | ![实例模组](docs/screenshots/instance-mods.png) |
 
-| 模组浏览 | 账户 |
+| 模组浏览（模组 / 资源包 / 光影） | 账户 |
 | --- | --- |
 | ![模组](docs/screenshots/mods.png) | ![账户](docs/screenshots/accounts.png) |
+
+| 存档管理与备份 | 崩溃诊断 |
+| --- | --- |
+| ![存档](docs/screenshots/worlds.png) | ![诊断](docs/screenshots/diagnose.png) |
 
 | 运行中（游戏已进入主菜单） | 外置登录弹窗 |
 | --- | --- |
@@ -97,7 +101,13 @@ cargo build --release
 | 控制台日志（着色、精简模式、落盘） | ✅ | 浅色日志面板 + 语义色文字；精简模式只显示游戏输出 |
 | 版本隔离 / 内存 / JVM 参数 / 游戏参数 | ✅ | 全局与实例两级，实例设置可覆盖全局 |
 | 启动后行为（保留/隐藏/退出启动器） | ✅ | 隐藏使用 `ViewportCommand::Visible(false)`，游戏退出后恢复 |
-| 更新检查 | ⛔ | 配置项保留但无更新器；「启动时预取版本清单」控制下载页列表的预加载 |
+| 更新检查（启动器本体） | ⛔ | 配置项保留但无更新器；「启动时预取版本清单」控制下载页列表的预加载 |
+| **实例完整性检查 / 修复** | ✅ | 核对客户端 Jar、依赖库、原生库、资源索引与资源对象，缺失项一键补齐（参考 HMCL 的检查思路） |
+| **模组更新检查** | ✅ | 本地 jar 的 SHA1 → Modrinth 版本比对，逐条或批量更新，保留禁用状态 |
+| **存档管理** | ✅ | 解析 level.dat（内置最小 NBT 读取器）显示名称/模式/版本/最后游玩，支持单条与全部备份为 zip、删除 |
+| **崩溃诊断** | ✅ | 读取最新 crash-report / latest.log，按 13 类特征给出中文建议与证据行 |
+| **导出启动脚本** | ✅ | 用当前参数生成 `.sh`（755）或 `.bat`，便于脚本化启动 |
+| **资源包 / 光影下载** | ✅ | Modrinth 按 project_type 检索并直接安装到 resourcepacks / shaderpacks |
 | 材质包 / Java 页签 | ✅（只读） | 列出实例 resourcepacks 与本地 Java，不做在线下载 |
 
 ---
@@ -152,6 +162,22 @@ cargo build --release
 - 控制台的 `LayoutJob` 由「每帧重建 600 行」改为**按 (行数, 过滤词, 宽度) 缓存**；
 - 入口卡的 Java 版本只读扫描缓存，不再在 UI 线程同步执行 `java -version`；
 - 「减少动态效果」现在同时关闭背景呼吸、按下缩放、按钮悬停上浮、弹窗入场与光效。
+
+### 参考 HMCL 新增的功能（本轮）
+
+功能取舍以「能复用现有下载/模组管线」为准，全部沿用 BA 界面：
+
+| 功能 | 实现要点 |
+| --- | --- |
+| 完整性检查 / 修复 | `services/integrity.rs`：沿 `inheritsFrom` 链核对客户端 Jar、`libraries`（含 natives classifiers）、资源索引与全部 objects；Jar/库做 SHA1 校验，资源对象只查存在性以保证速度。缺 URL 的条目单独记录为「不可修复」提示，不生成空请求。 |
+| 模组更新检查 | `services/updates.rs`：`POST /version_files` 批量反查已装版本 → `project/{id}/version` 取最新兼容版本 → 逐条/批量下载替换；禁用中的 jar 以 `.disabled` 保留状态。 |
+| 存档管理 | `services/nbt.rs` + `services/worlds.rs`：最小 NBT 读取器（gzip 自动识别）解析 `level.dat` 的 LevelName / GameType / LastPlayed / Version，读取 `icon.png`；备份用 zip 写入 `backups/<时间戳>_<目录>.zip`。 |
+| 崩溃诊断 | `services/crash.rs`：内置 13 条规则（内存不足、Java 过低、GL 驱动、重复模组、依赖缺失、核心文件被改、Fabric entrypoint 崩溃等），取最新报告尾部 2 MB 匹配并附证据行。 |
+| 导出启动脚本 | `services/script.rs`：把 `launch::build` 的结果写成带引号转义的脚本，Unix 附可执行位。 |
+| 资源包 / 光影 | Modrinth 搜索按 `project_type:mod|resourcepack|shader` 过滤；安装目录随类型切换，资源包/光影跳过依赖解析。 |
+
+未纳入：Microsoft 正版登录、整合包（.mrpack/MultiMC/CurseForge）导入导出、Java 运行时自动下载、
+Terracotta 联机、`servers.dat` 服务器管理、启动器自更新。它们要么需要额外服务端/签名证书，要么与本期「保持体积与依赖精简」目标冲突。
 
 ### 背景与动效
 
@@ -213,6 +239,12 @@ SMCL_WINDOW_SIZE=960x640            # 覆盖初始窗口尺寸（窄窗口验收
 - 用 `xdotool` 真实点击验证：导航切换、设置单选项写入 `config.json`、无账户启动的错误日志、
   点击光效（青色三角碎片 + 扩散环）与点击后界面继续响应；本轮又验证了账户胶囊跳转、
   控制台复制提示条、模组分段排序与搜索列表渲染（22 842 条结果 / 1 143 页）；
+- 完整性检查：真实 Fabric 1.20.1 实例「已核对 3654 个文件，未发现缺失」；构造的残缺实例能正确定位缺失资源索引；
+- 模组更新：Fabric API 0.92.4 被识别为可更新 → 一键更新到 0.92.13+1.20.1，旧文件删除、禁用状态保留，再检查显示已是最新；
+- 存档：自造 `level.dat` 被正确解析出「测试世界 · Schale / 1.20.1 / 创造 / 最后游玩时间」，备份产出 `backups/<时间戳>_TestWorld.zip`；
+- 崩溃诊断：自造崩溃报告命中「内存不足」与「模组依赖缺失或冲突」两条规则并附带证据行；
+- 导出启动脚本：生成 755 的 `.sh`，内容为带引号的 `cd` + `exec java …` 完整命令；
+- 资源包：Modrinth 资源包检索 → 安装 → 落在 `resourcepacks/FreshAnimations_v1.11.2_26.1+.zip`；
 - **真实启动进程**：release 版点击「启动」后，日志完整输出「构建参数 → 解压 6 个 native →
   classpath 30 条 → 游戏进程已启动 PID=…」，随后捕获游戏 stderr 并以红色显示，
   退出后记录「游戏进程已退出，退出代码: 1」，按钮状态自动回到「启动」。
