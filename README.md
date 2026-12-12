@@ -27,9 +27,9 @@
 | --- | --- |
 | ![模组](docs/screenshots/mods.png) | ![账户](docs/screenshots/accounts.png) |
 
-| 模组详情弹窗 | 外置登录弹窗 |
+| 运行中（游戏已进入主菜单） | 外置登录弹窗 |
 | --- | --- |
-| ![模组详情](docs/screenshots/mod-detail.png) | ![登录](docs/screenshots/login.png) |
+| ![运行中](docs/screenshots/running.png) | ![登录](docs/screenshots/login.png) |
 
 ## 为什么选 Rust + egui
 
@@ -219,8 +219,12 @@ SMCL_WINDOW_SIZE=960x640            # 覆盖初始窗口尺寸（窄窗口验收
   该实例（1.7.10 + Java 21）因 `libjinput-linux.so` 为 32 位而崩溃，属于 Java 版本不匹配的环境问题，
   需要 Java 8 才能真正进入游戏。
 
-**未验证**：进入游戏世界（本机只有 Java 11/17/21，测试实例需要 Java 8；未额外下载 1.20.1 的数百 MB 资源）、
-Windows/macOS 实机运行、Forge 安装器全流程（需要真实 Java 8/17 与数分钟安装）。
+补充本轮的真机验证：启动 **Fabric 1.20.1** 实例后，游戏在 Xvfb（llvmpipe 软件渲染）下真正进入主菜单——
+日志里可见 `Render thread/INFO` 的贴图图集创建、Realms 离线提示与着色器警告，说明 classpath、natives、
+资源索引与参数都正确；随后点击「结束进程」，日志依次输出「已请求结束游戏进程」与「游戏进程已退出，退出代码: -1」，
+游戏窗口关闭、启动器回到静止态。
+
+**未验证**：进入具体世界（需人工操作）、Windows/macOS 实机运行、Forge 安装器全流程（需要匹配的 Java 与数分钟安装）。
 点击光效只做了「可见 + 生命周期 + 不拦截输入」的验证，未逐帧比对上游 shader 的曲线。
 
 ---
