@@ -429,6 +429,8 @@ pub fn install_version(
 pub struct LoaderVersion {
     pub version: String,
     pub build: i64,
+    /// 镜像给出的安装器直链（NeoForge 列表接口会返回）
+    pub installer: Option<String>,
 }
 
 pub fn fetch_fabric_loader_versions(mc_version: &str) -> Result<Vec<String>, String> {
@@ -462,10 +464,149 @@ pub fn fetch_forge_loader_versions(mc_version: &str) -> Result<Vec<LoaderVersion
             out.push(LoaderVersion {
                 version: ver.to_owned(),
                 build,
+                installer: None,
             });
         }
     }
     out.sort_by(|a, b| b.build.cmp(&a.build));
+    Ok(out)
+}
+
+fn neoforge_prefix(mc_version: &str) -> Option<String> {
+    // Modern NeoForge 版本号与 MC 版本对应：1.21.1 → 21.1.，1.20.6 → 20.6.，1.21 → 21.0.
+    let mut it = mc_version.split('.');
+    let major = it.next().unwrap_or("");
+    if major != "1" {
+        return None;
+    }
+    let minor = it.next()?.parse::<u32>().ok()?;
+    let patch = it.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    Some(format!("{minor}.{patch}."))
+}
+
+fn parse_versions(s: &str) -> Vec<i64> {
+    s.trim_start_matches(|c: char| !c.is_ascii_digit())
+        .split(['.', '-', '+'])
+        .filter_map(|p| p.parse::<i64>().ok())
+        .collect()
+}
+
+fn version_greater(a: &str, b: &str) -> bool {
+    let (va, vb) = (parse_versions(a), parse_versions(b));
+    for i in 0..va.len().max(vb.len()) {
+        let x = *va.get(i).unwrap_or(&0);
+        let y = *vb.get(i).unwrap_or(&0);
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+/// NeoForge 版本列表：优先 BMCLAPI 接口（带安装器直链），失败时回退官方 maven metadata。
+pub fn fetch_neoforge_loader_versions(mc_version: &str) -> Result<Vec<LoaderVersion>, String> {
+    let mut out: Vec<LoaderVersion> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    // 1) BMCLAPI 列表：https://bmclapi2.bangbang93.com/neoforge/list/{mc}
+    let list_url = format!("https://bmclapi2.bangbang93.com/neoforge/list/{mc_version}");
+    match http::get_json_quick(&list_url) {
+        Ok(v) => {
+            if let Some(list) = v.as_array() {
+                for item in list {
+                    let Some(ver) = item.get("version").and_then(|x| x.as_str()) else {
+                        continue;
+                    };
+                    let installer = item
+                        .get("installerPath")
+                        .and_then(|x| x.as_str())
+                        .map(|p| format!("https://bmclapi2.bangbang93.com{p}"));
+                    out.push(LoaderVersion {
+                        version: ver.to_owned(),
+                        build: 0,
+                        installer,
+                    });
+                }
+            }
+        }
+        Err(e) => errors.push(format!("BMCLAPI: {e}")),
+    }
+
+    // 2) 官方 maven metadata 回退
+    if out.is_empty() {
+        let (meta_url, legacy) = if mc_version == "1.20.1" {
+            (
+                "https://maven.neoforged.net/releases/net/neoforged/forge/maven-metadata.xml"
+                    .to_owned(),
+                true,
+            )
+        } else {
+            (
+                "https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml"
+                    .to_owned(),
+                false,
+            )
+        };
+        match http::get_string(&meta_url) {
+            Ok(xml) => {
+                let prefix = neoforge_prefix(mc_version);
+                let legacy_prefix = format!("{mc_version}-");
+                let mut pos = 0usize;
+                while let Some(start) = xml[pos..].find("<version>") {
+                    let start = pos + start + "<version>".len();
+                    let Some(end) = xml[start..].find("</version>") else {
+                        break;
+                    };
+                    let full = xml[start..start + end].trim().to_owned();
+                    pos = start + end;
+                    let ver = if legacy {
+                        let Some(rest) = full.strip_prefix(&legacy_prefix) else {
+                            continue;
+                        };
+                        rest.to_owned()
+                    } else {
+                        match &prefix {
+                            Some(p) if full.starts_with(p) => full.clone(),
+                            _ => continue,
+                        }
+                    };
+                    out.push(LoaderVersion {
+                        version: ver.clone(),
+                        build: 0,
+                        installer: Some(format!(
+                            "https://maven.neoforged.net/releases/net/neoforged/{}/{}/{}-installer.jar",
+                            if legacy { "forge" } else { "neoforge" },
+                            if legacy { format!("{mc_version}-{ver}") } else { ver.clone() },
+                            if legacy { format!("forge-{mc_version}-{ver}") } else { format!("neoforge-{ver}") },
+                        )),
+                    });
+                }
+            }
+            Err(e) => errors.push(format!("官方 maven: {e}")),
+        }
+    }
+
+    if out.is_empty() {
+        return Err(if errors.is_empty() {
+            format!("未找到适用于 Minecraft {mc_version} 的 NeoForge 版本")
+        } else {
+            format!(
+                "获取 NeoForge 版本失败：{}",
+                errors.join(" / ")
+            )
+        });
+    }
+
+    out.sort_by(|a, b| {
+        if version_greater(&a.version, &b.version) {
+            std::cmp::Ordering::Less
+        } else if a.version == b.version {
+            std::cmp::Ordering::Equal
+        } else {
+            std::cmp::Ordering::Greater
+        }
+    });
+    out.dedup_by(|a, b| a.version == b.version);
     Ok(out)
 }
 

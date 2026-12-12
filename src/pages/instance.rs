@@ -300,6 +300,18 @@ fn game_config(app: &mut App, ui: &mut Ui) {
                     false,
                     ui.available_width(),
                 );
+                if let Some((kind, ver)) =
+                    system::loader_version_of_instance(&root, &instance)
+                {
+                    widgets::galley(
+                        ui,
+                        &format!("加载器：{kind} {ver}"),
+                        F_SMALL,
+                        MUTED,
+                        false,
+                        ui.available_width(),
+                    );
+                }
                 if app.inst.compat.is_fabric {
                     let loader = app.inst.compat.loader_version.clone().unwrap_or_default();
                     let ok = app.inst.compat.compatible();

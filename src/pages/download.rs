@@ -233,7 +233,8 @@ fn install_config(app: &mut App, ui: &mut Ui) {
         let loaders = [
             ("原版", "无修改的官方客户端"),
             ("Fabric", "轻量、更新快的现代加载器"),
-            ("Forge", "传统大型模组生态"),
+            ("Forge", "传统大型模组生态（1.20.1 及以下主选）"),
+            ("NeoForge", "Forge 分支，1.20.2+ 新模组主流"),
         ];
         for (i, (name, desc)) in loaders.iter().enumerate() {
             let selected = app.docker.loader == i;
@@ -374,31 +375,34 @@ fn fetch_loader_versions(app: &mut App, loader_index: usize, mc: &str) {
     app.docker.status = "正在获取加载器版本...".to_owned();
     app.docker.status_error = false;
     std::thread::spawn(move || {
-        if loader_index == 1 {
-            match download::fetch_fabric_loader_versions(&mc) {
-                Ok(list) => {
-                    crate::app::emit(&tx, Event::LoaderVersions(list, Vec::new()));
-                }
-                Err(e) => {
-                    crate::app::emit(&tx, Event::Log(crate::services::log::LogLine::error(format!(
-                        "获取 Fabric 版本失败：{e}"
-                    ))));
-                    crate::app::emit(&tx, Event::LoaderVersions(Vec::new(), Vec::new()));
-                }
+        let (label, result) = match loader_index {
+            1 => (
+                "Fabric",
+                download::fetch_fabric_loader_versions(&mc).map(|list| {
+                    list.into_iter()
+                        .map(|v| download::LoaderVersion {
+                            version: v,
+                            build: 0,
+                            installer: None,
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            ),
+            3 => ("NeoForge", download::fetch_neoforge_loader_versions(&mc)),
+            _ => ("Forge", download::fetch_forge_loader_versions(&mc)),
+        };
+        match result {
+            Ok(list) => {
+                crate::app::emit(&tx, Event::LoaderVersions(list));
             }
-        } else {
-            match download::fetch_forge_loader_versions(&mc) {
-                Ok(list) => {
-                    let versions = list.iter().map(|l| l.version.clone()).collect();
-                    let builds = list.iter().map(|l| l.build).collect();
-                    crate::app::emit(&tx, Event::LoaderVersions(versions, builds));
-                }
-                Err(e) => {
-                    crate::app::emit(&tx, Event::Log(crate::services::log::LogLine::error(format!(
-                        "获取 Forge 版本失败：{e}"
-                    ))));
-                    crate::app::emit(&tx, Event::LoaderVersions(Vec::new(), Vec::new()));
-                }
+            Err(e) => {
+                crate::app::emit(
+                    &tx,
+                    Event::Log(crate::services::log::LogLine::error(format!(
+                        "获取 {label} 版本失败：{e}"
+                    ))),
+                );
+                crate::app::emit(&tx, Event::LoaderVersions(Vec::new()));
             }
         }
     });
@@ -435,6 +439,18 @@ fn start_install(app: &mut App) {
                 .iter()
                 .position(|x| x == v)
                 .and_then(|i| app.docker.loader_builds.get(i).copied())
+        });
+    // NeoForge 的安装器直链来自 BMCLAPI 列表接口（可能为 None，安装器会自行回退）
+    let installer_hint = app
+        .docker
+        .loader_selected
+        .as_ref()
+        .and_then(|v| {
+            app.docker
+                .loader_versions
+                .iter()
+                .position(|x| x == v)
+                .and_then(|i| app.docker.loader_installers.get(i).cloned().flatten())
         });
     let tx = app.tx.clone();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -478,15 +494,16 @@ fn start_install(app: &mut App) {
             let loader_kind = match loader_index {
                 1 => system::LoaderKind::Fabric,
                 2 => system::LoaderKind::Forge,
+                3 => system::LoaderKind::NeoForge,
                 _ => system::LoaderKind::Vanilla,
             };
-            let default_name = if loader_index == 1 {
-                format!(
+            let default_name = match loader_index {
+                1 => format!(
                     "fabric-loader-{}-{mc_id}",
                     loader_version.clone().unwrap_or_default()
-                )
-            } else {
-                mc_id.clone()
+                ),
+                3 => format!("neoforge-{}", loader_version.clone().unwrap_or_default()),
+                _ => mc_id.clone(),
             };
             // 名称预校验（Forge 的最终名称由安装器决定）
             let resolved = system::resolve_instance_name(
@@ -536,6 +553,32 @@ fn start_install(app: &mut App) {
                         } else {
                             Some(resolved.as_str())
                         },
+                        &dl,
+                    )?;
+                    installed_name = Some(res.version_name.clone());
+                    if res.verified {
+                        Ok(format!("实例 {} 安装完成（校验通过）", res.version_name))
+                    } else {
+                        Ok(format!(
+                            "实例 {} 安装完成（校验警告：{}）",
+                            res.version_name, res.summary
+                        ))
+                    }
+                }
+                3 => {
+                    let lv = loader_version.clone().unwrap_or_default();
+                    let res = loader::install_neoforge_with_hint(
+                        &root,
+                        &mc_id,
+                        &lv,
+                        cfg.download_source_index,
+                        &java,
+                        if custom_name.is_empty() {
+                            None
+                        } else {
+                            Some(resolved.as_str())
+                        },
+                        installer_hint.as_deref(),
                         &dl,
                     )?;
                     installed_name = Some(res.version_name.clone());

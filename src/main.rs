@@ -15,6 +15,67 @@ fn main() -> eframe::Result {
     // rustls 需要显式安装加密后端（避免引入 aws-lc-rs）
     let _ = rustls::crypto::ring::default_provider().install_default();
 
+    // 诊断：`smcl --probe-neoforge <mc>` 列出 NeoForge 版本
+    if std::env::args().nth(1).as_deref() == Some("--probe-neoforge") {
+        let mc = std::env::args().nth(2).unwrap_or_else(|| "1.21.1".to_owned());
+        match services::download::fetch_neoforge_loader_versions(&mc) {
+            Ok(list) => {
+                println!("OK {} 个版本，最新 {} 个：", list.len(), list.len().min(5));
+                for v in list.iter().take(5) {
+                    println!(
+                        "  {} installer={}",
+                        v.version,
+                        v.installer.clone().unwrap_or_else(|| "<derive>".into())
+                    );
+                }
+            }
+            Err(e) => println!("ERR {e}"),
+        }
+        return Ok(());
+    }
+
+    // 诊断：`smcl --install-neoforge <mc> <ver> [source]` 安装 NeoForge 实例
+    if std::env::args().nth(1).as_deref() == Some("--install-neoforge") {
+        let mc = std::env::args().nth(2).unwrap_or_else(|| "1.20.1".to_owned());
+        let ver = std::env::args().nth(3).unwrap_or_default();
+        let source = std::env::args()
+            .nth(4)
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0);
+        let cfg = services::config::load();
+        let root = std::path::PathBuf::from(&cfg.minecraft_root);
+        let java = cfg
+            .selected_java_path
+            .clone()
+            .unwrap_or_else(|| "java".to_owned());
+        println!("root={} mc={} ver={} java={}", root.display(), mc, ver, java);
+        let progress: services::download::ProgressFn =
+            std::sync::Arc::new(|done, total, text| {
+                if done % 20 == 0 || done == total {
+                    println!("[{done}/{total}] {text}");
+                }
+            });
+        let log: services::download::LogFn =
+            std::sync::Arc::new(|message, _| println!("[log] {message}"));
+        let dl = services::download::Downloader::new(
+            source,
+            cfg.threads(),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            progress,
+            log,
+        );
+        match services::loader::install_neoforge_with_hint(
+            &root, &mc, &ver, source, &java, None, None, &dl,
+        ) {
+            Ok(res) => println!(
+                "NEOFORGE OK {} verified={} {}",
+                res.version_name, res.verified, res.summary
+            ),
+            Err(e) => println!("NEOFORGE ERR {e}"),
+        }
+        return Ok(());
+    }
+
     // 诊断：`smcl --probe-java <feature>` 查询 Adoptium 构建信息
     if std::env::args().nth(1).as_deref() == Some("--probe-java") {
         let feature = std::env::args()

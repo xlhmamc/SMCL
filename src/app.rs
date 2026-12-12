@@ -129,6 +129,7 @@ pub struct Docker {
     pub loader: usize, // 0=原版 1=Fabric 2=Forge
     pub loader_versions: Vec<String>,
     pub loader_builds: Vec<i64>,
+    pub loader_installers: Vec<Option<String>>,
     pub loader_selected: Option<String>,
     pub custom_name: String,
     pub fabric_api: bool,
@@ -147,6 +148,7 @@ impl Default for Docker {
             loader: 0,
             loader_versions: Vec::new(),
             loader_builds: Vec::new(),
+            loader_installers: Vec::new(),
             loader_selected: None,
             custom_name: String::new(),
             fabric_api: true,
@@ -267,7 +269,7 @@ pub enum Event {
     Versions(Vec<String>),
     Java(Vec<java::JavaInfo>),
     Manifest(Result<Vec<ManifestItem>, String>),
-    LoaderVersions(Vec<String>, Vec<i64>),
+    LoaderVersions(Vec<crate::services::download::LoaderVersion>),
     Progress(usize, usize, String),
     Install(Option<String>, Result<String, String>),
     Search(Result<(Vec<modrinth::SearchHit>, i64), String>),
@@ -1137,9 +1139,10 @@ impl App {
                         self.log_error(format!("版本清单获取失败：{e}"));
                     }
                 },
-                Event::LoaderVersions(versions, builds) => {
-                    self.docker.loader_versions = versions;
-                    self.docker.loader_builds = builds;
+                Event::LoaderVersions(list) => {
+                    self.docker.loader_versions = list.iter().map(|v| v.version.clone()).collect();
+                    self.docker.loader_builds = list.iter().map(|v| v.build).collect();
+                    self.docker.loader_installers = list.iter().map(|v| v.installer.clone()).collect();
                     self.docker.loader_selected = self.docker.loader_versions.first().cloned();
                     if self.docker.loader_versions.is_empty() {
                         self.docker.status = "未找到适合该游戏版本的加载器版本".to_owned();

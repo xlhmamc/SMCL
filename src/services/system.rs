@@ -120,6 +120,7 @@ pub enum LoaderKind {
     Vanilla,
     Fabric,
     Forge,
+    NeoForge,
 }
 
 const MAX_NAME_LEN: usize = 64;
@@ -207,13 +208,16 @@ fn can_overwrite(dir: &Path, name: &str, base_version: &str, kind: LoaderKind) -
     }
     let mut fabric = false;
     let mut forge = false;
+    let mut neoforge = false;
     let mut quilt = false;
     if let Some(libs) = v.get("libraries").and_then(|l| l.as_array()) {
         for lib in libs {
             let name = lib.get("name").and_then(|n| n.as_str()).unwrap_or("");
             if name.starts_with("net.fabricmc:fabric-loader:") {
                 fabric = true;
-            } else if name.starts_with("net.minecraftforge:") || name.starts_with("net.neoforged:") {
+            } else if name.starts_with("net.neoforged:") {
+                neoforge = true;
+            } else if name.starts_with("net.minecraftforge:") {
                 forge = true;
             } else if name.starts_with("org.quiltmc:quilt-loader:") {
                 quilt = true;
@@ -223,7 +227,8 @@ fn can_overwrite(dir: &Path, name: &str, base_version: &str, kind: LoaderKind) -
     match kind {
         LoaderKind::Fabric => fabric,
         LoaderKind::Forge => forge,
-        LoaderKind::Vanilla => !fabric && !forge && !quilt,
+        LoaderKind::NeoForge => neoforge,
+        LoaderKind::Vanilla => !fabric && !forge && !neoforge && !quilt,
     }
 }
 
@@ -425,6 +430,47 @@ pub fn loader_of_instance(minecraft_root: &str, name: &str) -> &'static str {
         }
     }
     "vanilla"
+}
+
+/// 读取实例的加载器与版本，例如 ("NeoForge", "21.1.80") / ("Fabric", "0.16.9")。
+pub fn loader_version_of_instance(minecraft_root: &str, name: &str) -> Option<(String, String)> {
+    let path = PathBuf::from(minecraft_root)
+        .join("versions")
+        .join(name)
+        .join(format!("{name}.json"));
+    let text = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let libs = v.get("libraries")?.as_array()?;
+    for lib in libs {
+        let lib_name = lib.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        let mut parts = lib_name.split(':');
+        let group = parts.next().unwrap_or("");
+        let artifact = parts.next().unwrap_or("");
+        let version = parts.next().unwrap_or("");
+        match (group, artifact) {
+            ("net.fabricmc", "fabric-loader") => {
+                return Some(("Fabric".to_owned(), version.to_owned()))
+            }
+            ("org.quiltmc", "quilt-loader") => {
+                return Some(("Quilt".to_owned(), version.to_owned()))
+            }
+            ("net.neoforged", "neoforge") => {
+                return Some(("NeoForge".to_owned(), version.to_owned()))
+            }
+            ("net.neoforged", "forge") => {
+                // 1.20.1 的 NeoForge 仍以 forge 名称发布（1.20.1-47.1.x）
+                return Some(("NeoForge".to_owned(), version.to_owned()))
+            }
+            ("net.neoforged", "fmlloader") => {
+                return Some(("NeoForge".to_owned(), version.to_owned()))
+            }
+            ("net.minecraftforge", "forge") | ("net.minecraftforge", "fmlloader") => {
+                return Some(("Forge".to_owned(), version.to_owned()))
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 pub fn read_inherits_from(json_path: &Path) -> Option<String> {

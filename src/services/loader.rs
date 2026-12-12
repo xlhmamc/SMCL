@@ -148,21 +148,44 @@ fn installer_candidates(
     forge_version: &str,
     build: Option<i64>,
     source: i32,
+    hint: Option<&str>,
 ) -> Vec<(&'static str, String)> {
     if flavor == InstallerFlavor::NeoForge {
-        let official = format!(
-            "https://maven.neoforged.net/releases/net/neoforged/neoforge/{forge_version}/neoforge-{forge_version}-installer.jar"
-        );
-        let mirror = format!(
-            "https://bmclapi2.bangbang93.com/neoforge/version/{forge_version}/installer"
-        );
-        let mut out = Vec::new();
-        if source == http::SOURCE_BMCLAPI {
-            out.push(("bmclapi", mirror));
-            out.push(("official", official));
+        // 1.20.1 的 NeoForge 仍在 net.neoforged:forge 分组下
+        let legacy = mc_version == "1.20.1";
+        let official = if legacy {
+            format!(
+                "https://maven.neoforged.net/releases/net/neoforged/forge/{mc_version}-{forge_version}/forge-{mc_version}-{forge_version}-installer.jar"
+            )
         } else {
+            format!(
+                "https://maven.neoforged.net/releases/net/neoforged/neoforge/{forge_version}/neoforge-{forge_version}-installer.jar"
+            )
+        };
+        let bmcl_maven = if legacy {
+            format!(
+                "https://bmclapi2.bangbang93.com/maven/net/neoforged/forge/{mc_version}-{forge_version}/forge-{mc_version}-{forge_version}-installer.jar"
+            )
+        } else {
+            format!(
+                "https://bmclapi2.bangbang93.com/maven/net/neoforged/neoforge/{forge_version}/neoforge-{forge_version}-installer.jar"
+            )
+        };
+        let mut out: Vec<(&'static str, String)> = Vec::new();
+        // 镜像优先时，1.20.1 的镜像安装器可能是旧构建（无 --installClient），所以旧版一律官方优先
+        let prefer_official = source != http::SOURCE_BMCLAPI || legacy;
+        if prefer_official {
             out.push(("official", official));
-            out.push(("bmclapi", mirror));
+            if let Some(h) = hint {
+                out.push(("list", h.to_owned()));
+            }
+            out.push(("bmclapi", bmcl_maven));
+        } else {
+            if let Some(h) = hint {
+                out.push(("list", h.to_owned()));
+            }
+            out.push(("bmclapi", bmcl_maven));
+            out.push(("official", official));
         }
         return out;
     }
@@ -185,16 +208,78 @@ fn installer_candidates(
     out
 }
 
+/// 运行 `java -jar installer --help`，判断安装器是否支持静默客户端安装。
+fn installer_supports_client(java: &str, installer: &Path) -> bool {
+    use std::io::Read;
+    let mut cmd = Command::new(java);
+    cmd.arg("-jar")
+        .arg(installer)
+        .arg("--help")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        // 无法运行则不做判断，交给后续安装步骤报错
+        return true;
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut s) = stdout {
+            let _ = s.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() > deadline {
+                    let _ = child.kill();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(_) => break,
+        }
+    }
+    let text = format!(
+        "{} {}",
+        out_handle.join().unwrap_or_default(),
+        err_handle.join().unwrap_or_default()
+    )
+    .to_lowercase();
+    text.contains("install-client") || text.contains("installclient")
+}
+
+#[allow(clippy::too_many_arguments)]
 fn download_installer(
     flavor: InstallerFlavor,
     mc_version: &str,
     forge_version: &str,
     build: Option<i64>,
     source: i32,
+    hint: Option<&str>,
+    java: &str,
     dest: &Path,
     log: &LogFn,
 ) -> Result<(), String> {
-    let candidates = installer_candidates(flavor, mc_version, forge_version, build, source);
+    let candidates =
+        installer_candidates(flavor, mc_version, forge_version, build, source, hint);
     let mut last_err = String::from("未知错误");
     for (name, url) in &candidates {
         log(&format!("尝试安装器下载源 {name}: {url}"), LogLevel::Info);
@@ -213,6 +298,13 @@ fn download_installer(
                     &format!("安装器下载完成：{} 字节", data.len()),
                     LogLevel::Info,
                 );
+                // 校验安装器是否支持静默客户端安装（部分镜像的历史构建只支持服务端/GUI）
+                if !installer_supports_client(java, dest) {
+                    last_err = format!("{name} 的安装器不支持静默客户端安装，尝试下一个源");
+                    log(&last_err, LogLevel::Warn);
+                    let _ = std::fs::remove_file(dest);
+                    continue;
+                }
                 return Ok(());
             }
             Err(e) => {
@@ -390,6 +482,33 @@ pub fn install_forge(
         forge_version,
         build,
         source,
+        None,
+        java,
+        custom_name,
+        dl,
+    )
+}
+
+/// NeoForge 安装（可显式指定安装器直链，来自 BMCLAPI 列表接口）。
+#[allow(clippy::too_many_arguments)]
+pub fn install_neoforge_with_hint(
+    minecraft_root: &Path,
+    mc_version: &str,
+    forge_version: &str,
+    source: i32,
+    java: &str,
+    custom_name: Option<&str>,
+    installer_hint: Option<&str>,
+    dl: &Downloader,
+) -> Result<ForgeInstallResult, String> {
+    install_loader(
+        InstallerFlavor::NeoForge,
+        minecraft_root,
+        mc_version,
+        forge_version,
+        None,
+        source,
+        installer_hint,
         java,
         custom_name,
         dl,
@@ -414,6 +533,7 @@ pub fn install_neoforge(
         forge_version,
         None,
         source,
+        None,
         java,
         custom_name,
         dl,
@@ -428,6 +548,7 @@ fn install_loader(
     forge_version: &str,
     build: Option<i64>,
     source: i32,
+    installer_hint: Option<&str>,
     java: &str,
     custom_name: Option<&str>,
     dl: &Downloader,
@@ -455,6 +576,8 @@ fn install_loader(
             forge_version,
             build,
             source,
+            installer_hint,
+            java,
             &installer,
             &log,
         )?;
@@ -565,6 +688,12 @@ fn is_loader_version(
                     .map(|m| m.contains("cpw.mods") || m.contains("bootstraplauncher"))
                     .unwrap_or(false)
         }
-        InstallerFlavor::NeoForge => lower.contains("neoforge"),
+        InstallerFlavor::NeoForge => {
+            lower.contains("neoforge")
+                || v.get("mainClass")
+                    .and_then(|m| m.as_str())
+                    .map(|m| m.contains("neoforged"))
+                    .unwrap_or(false)
+        }
     }
 }

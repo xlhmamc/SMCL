@@ -239,7 +239,9 @@ pub fn import(
 
     let loader_kind = if index.fabric_loader.is_some() {
         system::LoaderKind::Fabric
-    } else if index.forge.is_some() || index.neoforge.is_some() {
+    } else if index.neoforge.is_some() {
+        system::LoaderKind::NeoForge
+    } else if index.forge.is_some() {
         system::LoaderKind::Forge
     } else {
         system::LoaderKind::Vanilla
