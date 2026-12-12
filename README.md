@@ -62,6 +62,8 @@
 
 ## 下载（GitHub Release）
 
+最新发布：<https://github.com/xlhmamc/SMCL/releases/latest>
+
 `v*` 标签会触发 `.github/workflows/release.yml`，在 GitHub Actions 上分别构建并发布：
 
 | 平台 | 产物 | 说明 |
@@ -71,6 +73,7 @@
 | macOS Apple Silicon | `smcl-macos-aarch64.tar.gz` | M 系列；Intel Mac 可本地 `cargo build --release` |
 
 每个包都带 `.sha256`。工作流同时支持 `workflow_dispatch` 手动触发。
+实测：v0.3.0 三个平台均构建成功，Linux 包下载后可直接运行 `smcl --probe-manifest`，SHA256 与发布件一致。
 
 ## 构建与运行
 
