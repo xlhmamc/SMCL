@@ -1,11 +1,11 @@
-//! 下载页：Minecraft 版本安装（原版/Fabric/Forge）、Modrinth 模组、Java、材质包。
+//! 下载页：Minecraft 版本安装（原版/Fabric/Forge）、资源下载（模组/资源包/光影）、整合包、Java。
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use eframe::egui::{self, Align, Color32, Layout, Rect, ScrollArea, Sense, Ui, Vec2};
 
-use crate::app::{App, DetailState, DlTab, Event};
+use crate::app::{App, DetailState, Dialog, DlTab, Event};
 use crate::services::config::LauncherConfig;
 use crate::services::download::{self, Downloader};
 use crate::services::{loader, modrinth, mods, system};
@@ -14,39 +14,46 @@ use crate::widgets::{self, Btn, BtnKind, Icon};
 
 pub fn ui(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
-        let labels = ["Minecraft", "模组", "Java", "材质包"];
+        let labels = ["Minecraft", "资源", "整合包", "Java"];
         let mut current = match app.dl_tab {
             DlTab::Minecraft => 0,
             DlTab::Mods => 1,
-            DlTab::Java => 2,
-            DlTab::Packs => 3,
+            DlTab::Modpack => 2,
+            DlTab::Java => 3,
         };
         if widgets::tabs(ui, &labels, &mut current, 108.0) {
-            app.dl_tab = match current {
+            let next = match current {
                 0 => DlTab::Minecraft,
-                0 => {
+                1 => DlTab::Mods,
+                2 => DlTab::Modpack,
+                _ => DlTab::Java,
+            };
+            if next != app.dl_tab {
+                // 切换页签时重置列表与自动加载标记
+                app.browser.auto_started = false;
+                app.browser.hits.clear();
+                app.browser.status.clear();
+                app.browser.page = 1;
+                app.dl_tab = next;
+            }
+            match app.dl_tab {
+                DlTab::Minecraft => {
                     if app.docker.mc.is_empty() {
                         app.load_manifest();
                     }
-                    DlTab::Minecraft
                 }
-                1 => {
-                    if app.browser.hits.is_empty() {
+                DlTab::Mods | DlTab::Modpack => {
+                    if !app.browser.auto_started {
+                        app.browser.auto_started = true;
                         search_mods(app, true);
                     }
-                    DlTab::Mods
                 }
-                2 => {
+                DlTab::Java => {
                     if app.java_list.is_empty() {
                         app.refresh_java();
                     }
-                    DlTab::Java
                 }
-                _ => {
-                    app.load_resource_packs();
-                    DlTab::Packs
-                }
-            };
+            }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if !app.docker.status.is_empty() {
@@ -68,10 +75,16 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                 app.browser.auto_started = true;
                 search_mods(app, true);
             }
-            mod_browser(app, ui)
+            resource_browser(app, ui)
+        }
+        DlTab::Modpack => {
+            if !app.browser.auto_started {
+                app.browser.auto_started = true;
+                search_mods(app, true);
+            }
+            modpack_browser(app, ui)
         }
         DlTab::Java => java_tab(app, ui),
-        DlTab::Packs => packs_tab(app, ui),
     }
 }
 
@@ -552,30 +565,82 @@ fn start_install(app: &mut App) {
 
 // ---------------------------------------------------------------- 模组
 
-fn mod_browser(app: &mut App, ui: &mut Ui) {
-    let instances = app.versions.clone();
-    let current = app
-        .selected_version
-        .clone()
-        .unwrap_or_default();
+/// 「资源」页：模组 / 资源包 / 光影共用一套检索与安装面板。
+fn resource_browser(app: &mut App, ui: &mut Ui) {
     widgets::panel(ui, |ui| {
         let full = ui.available_width();
         ui.horizontal(|ui| {
             widgets::galley(ui, "目标实例", F_CAPTION, MUTED_SOFT, false, 60.0);
-            let mut sel = current.clone();
-            if widgets::combo(ui, "mods_instance", &mut sel, &instances, |v| v.clone(), 210.0) {
+            let instances = app.versions.clone();
+            let mut sel = app.selected_version.clone().unwrap_or_default();
+            if widgets::combo(ui, "res_instance", &mut sel, &instances, |v| v.clone(), 220.0) {
                 if Some(&sel) != app.selected_version.as_ref() {
                     app.select_version(Some(sel.clone()));
                 }
             }
-            ui.add_space(8.0);
+            if app.browser.kind != 0 {
+                ui.add_space(6.0);
+                widgets::badge(
+                    ui,
+                    if app.browser.kind == 1 {
+                        "安装到 resourcepacks/"
+                    } else {
+                        "安装到 shaderpacks/"
+                    },
+                    CHIP_BG,
+                    MUTED,
+                );
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::button(ui, Btn::new("打开目录", BtnKind::Ghost).h(28.0).small()) {
+                    let dir = match app.browser.kind {
+                        1 => app.cfg.game_dir(&app.inst.name).join("resourcepacks"),
+                        2 => app.cfg.game_dir(&app.inst.name).join("shaderpacks"),
+                        _ => app.cfg.mods_dir(&app.inst.name),
+                    };
+                    system::open_path(&dir);
+                }
+            });
+            let _ = full;
+        });
+        ui.add_space(8.0);
+
+        // 资源类型选择卡（带说明的模式选择）
+        let mut kind = app.browser.kind.min(2);
+        let cards = [
+            widgets::ChoiceCard {
+                icon: Icon::Download,
+                title: "模组",
+                subtitle: "安装到 mods/，自动补前置",
+            },
+            widgets::ChoiceCard {
+                icon: Icon::Folder,
+                title: "资源包",
+                subtitle: "安装到 resourcepacks/",
+            },
+            widgets::ChoiceCard {
+                icon: Icon::Sparkle,
+                title: "光影",
+                subtitle: "shaderpacks/，需 Iris 或 OptiFine",
+            },
+        ];
+        if widgets::choice_cards(ui, "res_kind", &cards, &mut kind) {
+            app.browser.kind = kind;
+            app.browser.hits.clear();
+            app.browser.page = 1;
+            search_mods_page(app, 1);
+        }
+
+        ui.add_space(8.0);
+        let full = ui.available_width();
+        ui.horizontal(|ui| {
             let mut query = app.browser.query.clone();
-            let search_w = (full - 210.0 - 60.0 - 84.0 - 84.0 - 60.0).max(160.0);
             let hint = match app.browser.kind {
                 1 => "搜索资源包（支持中英文）",
                 2 => "搜索光影（支持中英文）",
                 _ => "搜索模组（支持中英文）",
             };
+            let search_w = (full - 200.0).max(160.0);
             let resp = widgets::field_sized(ui, "", &mut query, hint, search_w);
             if resp.changed() {
                 app.browser.query = query;
@@ -593,42 +658,84 @@ fn mod_browser(app: &mut App, ui: &mut Ui) {
         });
     });
     ui.add_space(10.0);
+    results_panel(app, ui);
+}
 
-    let base = app
-        .selected_version
-        .as_ref()
-        .and_then(|v| system::base_version_of(&app.cfg.minecraft_root, v));
-    let loader = app
-        .selected_version
-        .as_deref()
-        .map(loader_of)
-        .unwrap_or("vanilla");
-
-    if loader == "vanilla" {
-        widgets::note(
+/// 「整合包」页：检索 Modrinth 整合包，安装时创建新实例；也支持导入本地 .mrpack。
+fn modpack_browser(app: &mut App, ui: &mut Ui) {
+    widgets::panel(ui, |ui| {
+        widgets::panel_header(ui, "整合包（Modrinth）", |ui| {
+            if widgets::button(
+                ui,
+                Btn::new("导入本地 .mrpack", BtnKind::Primary)
+                    .h(32.0)
+                    .small()
+                    .icon(Icon::Plus),
+            ) {
+                app.dialog = Dialog::ImportPack {
+                    dir: crate::services::config::base_dir()
+                        .join("modpacks")
+                        .display()
+                        .to_string(),
+                    path: String::new(),
+                    error: String::new(),
+                    busy: false,
+                };
+            }
+            if widgets::button(ui, Btn::new("打开 modpacks", BtnKind::Secondary).h(32.0).small()) {
+                system::open_path(&crate::services::config::base_dir().join("modpacks"));
+            }
+        });
+        ui.add_space(4.0);
+        widgets::hint_wrapped(
             ui,
-            "当前实例未安装 Fabric/Forge，无法加载模组。请先在 Minecraft 页安装带加载器的实例。",
+            "安装整合包会创建一个独立实例：自动安装清单要求的 Minecraft 版本与加载器，再下载模组与覆盖文件。整合包之间互不影响。",
         );
         ui.add_space(8.0);
-    }
+        let full = ui.available_width();
+        ui.horizontal(|ui| {
+            let mut query = app.browser.query.clone();
+            let search_w = (full - 200.0).max(160.0);
+            let resp = widgets::field_sized(ui, "", &mut query, "搜索整合包（支持中英文）", search_w);
+            if resp.changed() {
+                app.browser.query = query;
+            }
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                search_mods(app, true);
+            }
+            if widgets::button(ui, Btn::new("搜索", BtnKind::Primary).h(36.0).w(78.0)) {
+                search_mods(app, true);
+            }
+            if widgets::button(ui, Btn::new("推荐", BtnKind::Secondary).h(36.0).w(78.0)) {
+                app.browser.query.clear();
+                search_mods(app, true);
+            }
+        });
+    });
+    ui.add_space(10.0);
+    results_panel(app, ui);
+}
 
+/// 结果面板：排序、分页、列表与空状态。
+fn results_panel(app: &mut App, ui: &mut Ui) {
+    let noun = match app.dl_tab {
+        DlTab::Modpack => "整合包",
+        _ => match app.browser.kind {
+            1 => "资源包",
+            2 => "光影",
+            _ => "模组",
+        },
+    };
     widgets::panel(ui, |ui| {
         let pages = app.browser.pages;
         let page = app.browser.page;
         let mut sort = app.browser.sort;
-        if widgets::segmented(ui, "mod_sort", &["下载量", "最近更新"], &mut sort, 170.0) {
+        if widgets::segmented(ui, "res_sort", &["下载量", "最近更新"], &mut sort, 170.0) {
             app.browser.sort = sort;
             search_mods_page(app, 1);
         }
         ui.add_space(6.0);
-        let mut kind = app.browser.kind;
-        if widgets::segmented(ui, "mod_kind", &["模组", "资源包", "光影", "整合包"], &mut kind, 338.0) {
-            app.browser.kind = kind;
-            app.browser.hits.clear();
-            search_mods_page(app, 1);
-        }
-        ui.add_space(6.0);
-        widgets::panel_header(ui, "Modrinth 结果", |ui| {
+        widgets::panel_header(ui, &format!("Modrinth · {noun}"), |ui| {
             let next_ok = page < pages && !app.browser.loading;
             if widgets::button(
                 ui,
@@ -659,7 +766,6 @@ fn mod_browser(app: &mut App, ui: &mut Ui) {
                 search_mods_page(app, page - 1);
             }
         });
-        ui.add_space(6.0);
         if !app.browser.status.is_empty() {
             ui.horizontal(|ui| {
                 if app.browser.loading {
@@ -678,7 +784,7 @@ fn mod_browser(app: &mut App, ui: &mut Ui) {
         ui.add_space(6.0);
 
         ScrollArea::vertical()
-            .id_salt("mod_results")
+            .id_salt("res_results")
             .max_height(400.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -698,11 +804,25 @@ fn mod_browser(app: &mut App, ui: &mut Ui) {
                         )
                     })
                     .collect();
+                if hits.is_empty() && !app.browser.loading {
+                    ui.add_space(18.0);
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(320.0, 22.0), Sense::hover());
+                    crate::paint::motif_quartet(ui.painter(), r);
+                    ui.add_space(8.0);
+                    widgets::galley(
+                        ui,
+                        &format!("暂无{noun}。可点击「推荐」浏览热门项目，或换个关键词。"),
+                        F_SMALL,
+                        MUTED_SOFT,
+                        false,
+                        460.0,
+                    );
+                }
                 for (pid, title, desc, author, downloads, icon) in hits {
                     let row_w = ui.available_width();
                     let installed = app.browser.installed.contains(&pid);
+                    let is_modpack = app.dl_tab == DlTab::Modpack;
                     let (resp, _) = widgets::list_row(ui, 74.0, false, |ui| {
-                        // 图标
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
                         ui.painter().rect(
                             r,
@@ -721,13 +841,27 @@ fn mod_browser(app: &mut App, ui: &mut Ui) {
                         }
                         let _ = icon;
                         ui.add_space(12.0);
-                        let text_w = (row_w - 46.0 - 12.0 - 130.0).max(140.0);
+                        let text_w = (row_w - 46.0 - 12.0 - 150.0).max(140.0);
                         widgets::block(ui, text_w, 56.0, |ui| {
-                            widgets::galley(ui, &title, F_BODY, NAVY, true, text_w);
+                            ui.horizontal(|ui| {
+                                widgets::galley(ui, &title, F_BODY, NAVY, true, text_w - 90.0);
+                                if is_modpack {
+                                    widgets::badge(
+                                        ui,
+                                        "整合包",
+                                        Color32::from_rgb(0xff, 0xf3, 0xcf),
+                                        Color32::from_rgb(0x8a, 0x63, 0x0a),
+                                    );
+                                }
+                            });
                             widgets::galley(ui, &desc, F_CAPTION, MUTED, false, text_w);
                             widgets::galley(
                                 ui,
-                                &format!("作者 {author}　·　下载 {}", human_count(downloads)),
+                                &format!(
+                                    "作者 {author}　·　下载 {}{}",
+                                    human_count(downloads),
+                                    if is_modpack { "　·　安装后创建新实例" } else { "" }
+                                ),
                                 F_CAPTION,
                                 MUTED_SOFT,
                                 false,
@@ -735,11 +869,18 @@ fn mod_browser(app: &mut App, ui: &mut Ui) {
                             );
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::button(ui, Btn::new("查看 →", BtnKind::Secondary).h(32.0).small())
-                            {
+                            if widgets::button(
+                                ui,
+                                Btn::new(
+                                    if is_modpack { "查看 →" } else { "查看 →" },
+                                    BtnKind::Secondary,
+                                )
+                                .h(32.0)
+                                .small(),
+                            ) {
                                 open_detail(app, &pid);
                             }
-                            if installed && app.browser.kind == 0 {
+                            if installed && !is_modpack && app.dl_tab == DlTab::Mods && app.browser.kind == 0 {
                                 widgets::badge(
                                     ui,
                                     "已安装",
@@ -754,23 +895,8 @@ fn mod_browser(app: &mut App, ui: &mut Ui) {
                     }
                     ui.add_space(4.0);
                 }
-                if app.browser.hits.is_empty() && !app.browser.loading {
-                    ui.add_space(18.0);
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(320.0, 22.0), Sense::hover());
-                    crate::paint::motif_quartet(ui.painter(), r);
-                    ui.add_space(8.0);
-                    widgets::galley(
-                        ui,
-                        "没有结果。可点击「推荐」浏览该实例可用的热门模组。",
-                        F_SMALL,
-                        MUTED_SOFT,
-                        false,
-                        460.0,
-                    );
-                }
             });
     });
-    let _ = base;
 }
 
 fn human_count(n: i64) -> String {
@@ -783,18 +909,6 @@ fn human_count(n: i64) -> String {
     }
 }
 
-fn loader_of(instance: &str) -> &'static str {
-    let lower = instance.to_lowercase();
-    if lower.contains("forge") {
-        "forge"
-    } else if lower.contains("fabric") {
-        "fabric"
-    } else if lower.contains("quilt") {
-        "quilt"
-    } else {
-        "vanilla"
-    }
-}
 
 pub fn search_mods(app: &mut App, reset: bool) {
     if reset {
@@ -807,28 +921,42 @@ fn search_mods_page(app: &mut App, page: i32) {
     if app.browser.loading {
         return;
     }
-    let Some(instance) = app.selected_version.clone() else {
+    // 整合包页签不依赖当前实例；其余类型需要实例来限定游戏版本与加载器
+    let is_modpack = app.dl_tab == DlTab::Modpack;
+    let instance = app.selected_version.clone().unwrap_or_default();
+    if !is_modpack && instance.is_empty() {
         app.browser.status = "请先选择一个游戏实例".to_owned();
         return;
+    }
+    let loader = if instance.is_empty() {
+        "vanilla"
+    } else {
+        system::loader_of_instance(&app.cfg.minecraft_root, &instance)
     };
-    let loader = loader_of(&instance);
-    let project_type = match app.browser.kind {
-        1 => "resourcepack",
-        2 => "shader",
-        3 => "modpack",
-        _ => "mod",
+    let project_type = if is_modpack {
+        "modpack"
+    } else {
+        match app.browser.kind {
+            1 => "resourcepack",
+            2 => "shader",
+            _ => "mod",
+        }
     };
-    if loader == "vanilla" && project_type == "mod" {
+    if !is_modpack && loader == "vanilla" && project_type == "mod" {
         app.browser.status = "当前实例是原版，无法加载模组".to_owned();
         app.browser.hits.clear();
         return;
     }
-    let mc = system::base_version_of(&app.cfg.minecraft_root, &instance)
-        .unwrap_or_else(|| instance.clone());
+    let mc = if is_modpack {
+        // 整合包不按游戏版本过滤，交由详情页展示各自支持的版本
+        String::new()
+    } else {
+        system::base_version_of(&app.cfg.minecraft_root, &instance)
+            .unwrap_or_else(|| instance.clone())
+    };
     let query = app.browser.query.clone();
     let sort = app.browser.sort;
     let offset = (page - 1) * 20;
-    let _ = project_type;
     app.browser.loading = true;
     app.browser.page = page;
     app.browser.status = format!("正在获取第 {page} 页...");
@@ -907,9 +1035,10 @@ pub fn install_selected_mod(app: &mut App) {
     let Some(instance) = app.selected_version.clone() else {
         return;
     };
-    let loader = loader_of(&instance);
+    let loader = system::loader_of_instance(&app.cfg.minecraft_root, &instance);
     let kind = app.browser.kind;
-    // 目标目录随资源类型变化：模组 / 资源包 / 光影 / 整合包
+    let is_modpack = app.dl_tab == DlTab::Modpack;
+    // 目标目录随资源类型变化：模组 / 资源包 / 光影（整合包走导入流程）
     let (mods_dir, is_mod) = match kind {
         1 => (app.cfg.game_dir(&instance).join("resourcepacks"), false),
         2 => (app.cfg.game_dir(&instance).join("shaderpacks"), false),
@@ -948,7 +1077,7 @@ pub fn install_selected_mod(app: &mut App) {
             log,
         );
         let result = (|| -> Result<String, String> {
-            if kind == 3 {
+            if is_modpack {
                 // 整合包：先下载 .mrpack，再交给导入流程
                 (dl.progress)(0, 1, &format!("下载整合包 {}", version.file_name));
                 let data = crate::services::mods::download_version_file(&version)?;
@@ -1166,55 +1295,3 @@ fn java_tab(app: &mut App, ui: &mut Ui) {
     });
 }
 
-// ---------------------------------------------------------------- 材质包
-
-fn packs_tab(app: &mut App, ui: &mut Ui) {
-    let instance = app.inst.name.clone();
-    let dir = app.cfg.game_dir(&instance).join("resourcepacks");
-    widgets::panel(ui, |ui| {
-        ui.horizontal(|ui| {
-            widgets::galley(ui, "材质包", F_HEAD, NAVY, true, f32::INFINITY);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::button(ui, Btn::new("打开文件夹", BtnKind::Secondary).h(32.0).small()) {
-                    system::open_path(&dir);
-                }
-                if widgets::button(ui, Btn::new("刷新", BtnKind::Ghost).h(32.0).small()) {
-                    app.load_resource_packs();
-                }
-            });
-        });
-        widgets::hint_wrapped(
-            ui,
-            "列出当前实例 resourcepacks 目录内的材质包。启用/排序仍由游戏内「选项 → 资源包」控制。",
-        );
-        ui.add_space(8.0);
-        let items = app.packs.items.clone();
-        if items.is_empty() {
-            widgets::note(ui, "该实例还没有材质包。把 zip 放进 resourcepacks 目录后点击刷新。");
-            return;
-        }
-        ScrollArea::vertical()
-            .id_salt("packs")
-            .max_height(400.0)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                for (name, size) in items {
-                    let (_, _) = widgets::list_row(ui, 44.0, false, |ui| {
-                        widgets::galley(ui, &name, F_BODY, INK, false, 420.0);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            widgets::galley(
-                                ui,
-                                &format!("{:.1} MB", size as f64 / 1_048_576.0),
-                                F_CAPTION,
-                                MUTED_SOFT,
-                                false,
-                                f32::INFINITY,
-                            );
-                        });
-                    });
-                    ui.add_space(4.0);
-                }
-            });
-    });
-}

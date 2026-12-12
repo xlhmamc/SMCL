@@ -1658,6 +1658,85 @@ pub fn segmented(
     changed
 }
 
+/// 选择卡（带说明的模式选择，`.ba-check--card` 的按钮化用法）。
+pub struct ChoiceCard<'a> {
+    pub icon: Icon,
+    pub title: &'a str,
+    pub subtitle: &'a str,
+}
+
+/// 一排选择卡：图标 + 标题 + 说明，选中态为浅蓝底 + 左侧青边。
+pub fn choice_cards(
+    ui: &mut Ui,
+    salt: &str,
+    cards: &[ChoiceCard<'_>],
+    current: &mut usize,
+) -> bool {
+    let gap = 10.0;
+    let total = ui.available_width();
+    let w = ((total - gap * (cards.len().saturating_sub(1) as f32)) / cards.len().max(1) as f32)
+        .max(120.0);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (i, card) in cards.iter().enumerate() {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 64.0), Sense::click());
+            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            let selected = *current == i;
+            let p = ui.painter();
+            let fill = if selected {
+                Color32::from_rgb(0xea, 0xf7, 0xff)
+            } else if resp.hovered() {
+                ROW_HOVER
+            } else {
+                PAPER
+            };
+            p.rect(
+                rect,
+                egui::CornerRadius::same(R_MD),
+                fill,
+                Stroke::new(1.0, if selected { CYAN } else { LINE_SOFT }),
+                StrokeKind::Inside,
+            );
+            if selected {
+                p.rect_filled(
+                    Rect::from_min_size(
+                        rect.left_top() + Vec2::new(0.0, 6.0),
+                        Vec2::new(3.0, rect.height() - 12.0),
+                    ),
+                    egui::CornerRadius::same(2),
+                    CYAN,
+                );
+            }
+            let icon_rect = Rect::from_min_size(
+                rect.left_top() + Vec2::new(12.0, 14.0),
+                Vec2::splat(22.0),
+            );
+            glyph(p, icon_rect, card.icon, if selected { NAVY } else { ICON_BLUE });
+            p.text(
+                Pos2::new(icon_rect.right() + 10.0, rect.top() + 22.0),
+                Align2::LEFT_CENTER,
+                card.title,
+                font(F_SMALL + 1.5),
+                if selected { NAVY } else { INK },
+            );
+            p.text(
+                Pos2::new(icon_rect.right() + 10.0, rect.top() + 42.0),
+                Align2::LEFT_CENTER,
+                fit_text(ui, card.subtitle, F_CAPTION, w - 44.0),
+                font(F_CAPTION),
+                MUTED_SOFT,
+            );
+            if resp.clicked() && !selected {
+                *current = i;
+                changed = true;
+            }
+        }
+    });
+    let _ = salt;
+    changed
+}
+
 /// 小统计块（数值 + 说明），用于入口卡的摘要行。
 pub fn stat(ui: &mut Ui, label: &str, value: &str) {
     ui.vertical(|ui| {

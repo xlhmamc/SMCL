@@ -23,9 +23,13 @@
 | --- | --- |
 | ![下载](docs/screenshots/download.png) | ![实例模组](docs/screenshots/instance-mods.png) |
 
-| 模组浏览（模组 / 资源包 / 光影） | 账户 |
+| 资源下载（模组 / 资源包 / 光影） | 整合包浏览与安装 |
 | --- | --- |
-| ![模组](docs/screenshots/mods.png) | ![账户](docs/screenshots/accounts.png) |
+| ![资源下载](docs/screenshots/mods.png) | ![整合包](docs/screenshots/modpack-browser.png) |
+
+| 账户 | 登录 |
+| --- | --- |
+| ![账户](docs/screenshots/accounts.png) | ![登录](docs/screenshots/login.png) |
 
 | 存档管理与备份 | 崩溃诊断 |
 | --- | --- |
@@ -39,9 +43,7 @@
 | --- | --- |
 | ![资源包](docs/screenshots/resources.png) | ![整合包运行](docs/screenshots/modpack-running.png) |
 
-| 运行中（游戏已进入主菜单） | 外置登录弹窗 |
-| --- | --- |
-| ![运行中](docs/screenshots/running.png) | ![登录](docs/screenshots/login.png) |
+
 
 ## 为什么选 Rust + egui
 
@@ -115,7 +117,8 @@ cargo build --release
 | **存档管理** | ✅ | 解析 level.dat（内置最小 NBT 读取器）显示名称/模式/版本/最后游玩，支持单条与全部备份为 zip、删除 |
 | **崩溃诊断** | ✅ | 读取最新 crash-report / latest.log，按 13 类特征给出中文建议与证据行 |
 | **导出启动脚本** | ✅ | 用当前参数生成 `.sh`（755）或 `.bat`，便于脚本化启动 |
-| **资源包 / 光影下载** | ✅ | Modrinth 按 project_type 检索并直接安装到 resourcepacks / shaderpacks |
+| **资源下载（模组/资源包/光影）** | ✅ | 「下载 → 资源」页用三张选择卡切换类型：模组装到 mods/ 并自动补前置，资源包装到 resourcepacks/，光影装到 shaderpacks/（提示需 Iris/OptiFine）；检索按 project_type + 游戏版本 + 加载器过滤 |
+| **整合包浏览与安装** | ✅ | 独立「整合包」页签：按 project_type:modpack 检索（不按版本过滤），详情里选版本即可一键下载并导入为新实例；也可直接导入本地 `.mrpack` |
 | **整合包（.mrpack）** | ✅ | 导入：自动装基础版本 + 加载器 → 下载清单文件 → 展开 overrides；导出：Modrinth 可识别的 jar 作为远程引用，其余写入 overrides |
 | **Java 运行时下载** | ✅ | Adoptium Temurin：按版本/系统/架构查询 → 下载（SHA256 校验）→ 解压到 runtime/ → 自动设为当前 Java |
 | **资源包 / 光影管理** | ✅ | 实例页「资源包」页签：启用/禁用（`.disabled`）、删除、打开目录 |
@@ -125,7 +128,7 @@ cargo build --release
 | **下载源测速** | ✅ | 三源并行拉取清单比较耗时，可一键切换最快源 |
 | **崩溃后自动诊断** | ✅ | 异常退出码自动触发诊断并提示 |
 | **NeoForge 安装** | ✅（代码就绪） | 复用 Forge 安装器流程，安装器取自 maven.neoforged.net，失败可回退 BMCLAPI |
-| 材质包 / Java 页签 | ✅（只读） | 列出实例 resourcepacks 与本地 Java，不做在线下载 |
+| Java 页签 | ✅ | 列出本地 Java，并可从 Adoptium 下载 Temurin 运行时 |
 
 ---
 
@@ -229,7 +232,9 @@ cargo build --release
    现在完全按版本 JSON 的 `natives`/`classifiers` 与前缀规则解析，缺失时按镜像补齐，启动前重建目录。
 2. **资源索引继承**：`assetIndex` 只写在父版本时会被漏读（原版亦有此问题），现已两级读取。
 3. **下载健壮性**：单文件重试 3 次并回退官方源，新增 45 秒单次读取超时；实测镜像偶发断连不再拖住整批下载。
-4. **UI 渲染线程唤醒**：egui 是反应式重绘，后台任务完成后主动 `request_repaint()`，
+4. **下载页结构**：原来「模组 / 材质包」两个页签各自为政，现在整合为「资源」（模组/资源包/光影三种类型卡片）与「整合包」两个页签，安装目标目录、按钮文案、空状态都随类型变化。
+5. **facets 拼接**：重构时一度把 `project_type` 与 `versions` 拼进同一个数组，导致 Modrinth 返回空结果/500；现按「每组一个数组」的规则生成，并用真实检索验证（模组 18 503、资源包 18 523、光影 724、整合包 19 388）。
+6. **UI 渲染线程唤醒**：egui 是反应式重绘，后台任务完成后主动 `request_repaint()`，
    修复了「版本清单加载完成但界面不刷新」的问题。
 5. **实例重命名**：目录、JSON 文件名、`id`、当前选中项与实例配置一次性同步，并做失败回滚。
 6. **布局溢出**：双列布局按显式矩形分配并裁剪，长路径/长版本名不再把按钮挤出面板；
@@ -238,7 +243,7 @@ cargo build --release
    第一次点击就会卡死界面；现在改为「取状态 → 解锁绘制 → 写回」，并已用真实点击验证粒子与扩散环正常。
 8. **窄窗口布局**：入口卡在宽度不足 660px 时把「启动」按钮移到文字块下方，
    实例名与账户/Java/内存摘要不再被按钮压住；双列布局在更窄时自动堆叠为单列。
-9. **单文件发布**：去掉 .NET 运行时依赖，附带的 `config.json` 字段与原版完全相同。
+10. **单文件发布**：去掉 .NET 运行时依赖，附带的 `config.json` 字段与原版完全相同。
 
 ---
 
@@ -273,6 +278,8 @@ SMCL_WINDOW_SIZE=960x640            # 覆盖初始窗口尺寸（窄窗口验收
 - 崩溃诊断：自造崩溃报告命中「内存不足」与「模组依赖缺失或冲突」两条规则并附带证据行；
 - 导出启动脚本：生成 755 的 `.sh`，内容为带引号的 `cd` + `exec java …` 完整命令；
 - 资源包：Modrinth 资源包检索 → 安装 → 落在 `resourcepacks/FreshAnimations_v1.11.2_26.1+.zip`；
+- 光影：检索（724 个结果）→ 详情选版本 → 安装 → 落在 `shaderpacks/ComplementaryReimagined_r5.10.1.zip`；
+- 整合包在线安装：`Fabulously Optimized` 详情选 `5.2.8 for 1.20.1` → 自动下载 `.mrpack` → 复用已装 1.20.1 与 Fabric 0.14.22 → 52 个文件 + 27 个覆盖文件 → 新实例 `Fabulously Optimized-5.2.8-2`；
 - Java 运行时：Adoptium 下载 JDK 8 并解压到 `runtime/temurin-8-linux-x64/bin/java`，实际运行输出
   `openjdk version "1.8.0_514"`；下载源测速得出「Mojang 官方 1072 ms / BMCLAPI 1574 ms / MCBBS 失败」并可一键切换；
 - 整合包：导入 `Fabulously Optimized 5.2.8`（Minecraft 1.20.1 + Fabric 0.14.22，52 个文件）→

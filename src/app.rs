@@ -47,8 +47,8 @@ impl Page {
 pub enum DlTab {
     Minecraft,
     Mods,
+    Modpack,
     Java,
-    Packs,
 }
 
 #[derive(Clone)]
@@ -195,16 +195,6 @@ impl Default for Browser {
     }
 }
 
-pub struct PacksState {
-    pub items: Vec<(String, u64)>,
-}
-
-impl Default for PacksState {
-    fn default() -> Self {
-        Self { items: Vec::new() }
-    }
-}
-
 pub struct InstanceState {
     pub name: String,
     pub tab: usize, // 0=游戏配置 1=模组管理 2=存档 3=诊断
@@ -329,7 +319,6 @@ pub struct App {
 
     pub docker: Docker,
     pub browser: Browser,
-    pub packs: PacksState,
     pub inst: InstanceState,
     pub settings_tab: usize,
     pub acct: AccountsState,
@@ -393,7 +382,6 @@ impl App {
             game: None,
             docker: Docker::default(),
             browser: Browser::default(),
-            packs: PacksState::default(),
             inst: InstanceState::default(),
             settings_tab: 0,
             acct: AccountsState { editing: None },
@@ -452,7 +440,12 @@ impl App {
                 }
                 "download-packs" => {
                     app.page = Page::Download;
-                    app.dl_tab = DlTab::Packs;
+                    app.dl_tab = DlTab::Mods;
+                    app.browser.kind = 1;
+                }
+                "download-modpack" => {
+                    app.page = Page::Download;
+                    app.dl_tab = DlTab::Modpack;
                 }
                 "instance" => app.page = Page::Instance,
                 "instance-mods" => {
@@ -751,18 +744,7 @@ impl App {
         let mods_dir = self.cfg.mods_dir(&name);
         let mc = crate::services::system::base_version_of(&self.cfg.minecraft_root, &name)
             .unwrap_or_else(|| name.clone());
-        let loader = {
-            let lower = name.to_lowercase();
-            if lower.contains("forge") {
-                "forge"
-            } else if lower.contains("quilt") {
-                "quilt"
-            } else if lower.contains("fabric") {
-                "fabric"
-            } else {
-                "vanilla"
-            }
-        };
+        let loader = crate::services::system::loader_of_instance(&self.cfg.minecraft_root, &name);
         let tx = self.tx.clone();
         self.inst.updates_busy = true;
         self.log("正在检查模组更新（Modrinth 版本比对）...");
@@ -1061,23 +1043,6 @@ impl App {
         });
     }
 
-    pub fn load_resource_packs(&mut self) {
-        let name = self.inst.name.clone();
-        let dir = self.cfg.game_dir(&name).join("resourcepacks");
-        let mut items = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for e in entries.flatten() {
-                if let Ok(meta) = e.metadata() {
-                    if meta.is_file() {
-                        items.push((e.file_name().to_string_lossy().into_owned(), meta.len()));
-                    }
-                }
-            }
-        }
-        items.sort();
-        self.packs.items = items;
-    }
-
     pub fn select_version(&mut self, name: Option<String>) {
         self.selected_version = name.clone();
         self.cfg.selected_game_version = name.clone();
@@ -1086,7 +1051,7 @@ impl App {
             self.inst.name = name.clone();
             self.inst.cfg = config::load_instance_config(&self.cfg.minecraft_root, &name);
             self.refresh_mods();
-            self.load_resource_packs();
+            self.load_instance_resources();
             if let Some(java) = &self.cfg.selected_java_path {
                 let ver = self
                     .java_list
@@ -1237,10 +1202,13 @@ impl App {
                                     hit,
                                 })
                                 .collect();
-                            let noun = match self.browser.kind {
-                                1 => "资源包",
-                                2 => "光影",
-                                _ => "模组",
+                            let noun = match self.dl_tab {
+                                DlTab::Modpack => "整合包",
+                                _ => match self.browser.kind {
+                                    1 => "资源包",
+                                    2 => "光影",
+                                    _ => "模组",
+                                },
                             };
                             self.browser.status = format!(
                                 "共 {} 个{noun}，第 {}/{} 页",
@@ -1285,6 +1253,8 @@ impl App {
                 }
                 Event::ModInstalled(result) => {
                     self.busy = false;
+                    self.docker.status.clear();
+                    self.docker.progress = 0.0;
                     if let Some(detail) = &mut self.mod_detail {
                         detail.installing = false;
                         detail.status = match &result {
@@ -1482,6 +1452,8 @@ impl App {
                 Event::PackImported(result) => {
                     self.busy = false;
                     self.docker.installing = false;
+                    self.docker.progress = 0.0;
+                    self.docker.status.clear();
                     self.dialog = Dialog::None;
                     match result {
                         Ok((instance, msg)) => {
@@ -1502,6 +1474,8 @@ impl App {
                 }
                 Event::PackExported(result) => {
                     self.busy = false;
+                    self.docker.status.clear();
+                    self.docker.progress = 0.0;
                     match result {
                         Ok(msg) => {
                             self.toast(msg.clone());

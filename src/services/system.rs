@@ -389,6 +389,44 @@ pub fn list_version_dirs(versions_root: &Path) -> Vec<String> {
     out
 }
 
+/// 从实例版本 JSON 的 libraries 判定加载器：fabric / forge / neoforge / quilt / vanilla。
+pub fn loader_of_instance(minecraft_root: &str, name: &str) -> &'static str {
+    let path = PathBuf::from(minecraft_root)
+        .join("versions")
+        .join(name)
+        .join(format!("{name}.json"));
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return "vanilla";
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return "vanilla";
+    };
+    let mut kinds = 0;
+    if let Some(libs) = v.get("libraries").and_then(|l| l.as_array()) {
+        for lib in libs {
+            let lib_name = lib.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            if lib_name.starts_with("net.fabricmc:fabric-loader:") {
+                return "fabric";
+            }
+            if lib_name.starts_with("org.quiltmc:quilt-loader:") {
+                return "quilt";
+            }
+            if lib_name.starts_with("net.neoforged:neoforge:") {
+                kinds += 1;
+                if kinds > 0 {
+                    return "neoforge";
+                }
+            }
+            if lib_name.starts_with("net.minecraftforge:forge:")
+                || lib_name.starts_with("net.minecraftforge:fmlloader:")
+            {
+                return "forge";
+            }
+        }
+    }
+    "vanilla"
+}
+
 pub fn read_inherits_from(json_path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(json_path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;

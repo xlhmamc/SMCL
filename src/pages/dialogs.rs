@@ -574,11 +574,14 @@ fn mod_detail(app: &mut App, ctx: &egui::Context) {
                     if installing {
                         "安装中..."
                     } else {
-                        match app.browser.kind {
-                            1 => "安装到资源包",
-                            2 => "安装到光影",
-                            3 => "安装整合包",
-                            _ => "安装到实例",
+                        if app.dl_tab == crate::app::DlTab::Modpack {
+                            "安装整合包"
+                        } else {
+                            match app.browser.kind {
+                                1 => "安装到资源包",
+                                2 => "安装到光影",
+                                _ => "安装到实例",
+                            }
                         }
                     },
                     BtnKind::Accent,

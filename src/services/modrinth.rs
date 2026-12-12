@@ -95,21 +95,16 @@ pub fn search_typed(
     sort: usize,
     project_type: &str,
 ) -> Result<SearchPage, String> {
-    let facets = match project_type {
-        "resourcepack" | "shader" => {
-            format!("[[\"project_type:{project_type}\"],[\"versions:{mc_version}\"]]")
-        }
-        _ => {
-            if loader.eq_ignore_ascii_case("vanilla") {
-                format!("[[\"project_type:mod\"],[\"versions:{mc_version}\"]]")
-            } else {
-                format!(
-                    "[[\"project_type:mod\"],[\"versions:{mc_version}\"],[\"categories:{}\"]]",
-                    loader.to_lowercase()
-                )
-            }
-        }
-    };
+    // Modrinth facets 是「多个 AND 组」的数组：每组是字符串数组（组内为 OR）
+    let mut groups: Vec<String> = vec![format!("[\"project_type:{project_type}\"]")];
+    if !mc_version.is_empty() {
+        groups.push(format!("[\"versions:{mc_version}\"]"));
+    }
+    if matches!(project_type, "mod") && !loader.is_empty() && !loader.eq_ignore_ascii_case("vanilla")
+    {
+        groups.push(format!("[\"categories:{}\"]", loader.to_lowercase()));
+    }
+    let facets = format!("[{}]", groups.join(","));
     let index = if sort == 1 { "updated" } else { "downloads" };
     let query_part = format!(
         "search?query={}&facets={}&limit={limit}&offset={offset}&index={index}",

@@ -73,7 +73,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
             }
             if widgets::button(ui, Btn::new("刷新", BtnKind::Primary).h(38.0)) {
                 app.refresh_mods();
-                app.load_resource_packs();
+                app.load_instance_resources();
                 app.load_worlds();
                 app.analyze_crash();
                 app.toast("已刷新实例信息");
@@ -675,7 +675,7 @@ fn mod_manager(app: &mut App, ui: &mut Ui) {
         if rows.is_empty() {
             widgets::note(
                 ui,
-                "该实例还没有模组。可在「下载 → 模组」页安装，或把 jar 放进 mods 目录后刷新。",
+                "该实例还没有模组。可在「下载 → 资源」页安装，或把 jar 放进 mods 目录后刷新。",
             );
             return;
         }
@@ -859,7 +859,7 @@ fn resource_section(app: &mut App, ui: &mut Ui, title: &str, folder: &str, is_pa
         if entries.is_empty() {
             widgets::note(
                 ui,
-                &format!("{folder}/ 目录为空。可在「下载 → 模组」页把类型切到{}后安装。",
+                &format!("{folder}/ 目录为空。可在「下载 → 资源」页把类型切到{}后安装。",
                     if is_pack { "资源包" } else { "光影" }),
             );
             return;
