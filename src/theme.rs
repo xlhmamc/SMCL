@@ -54,6 +54,14 @@ pub const F_SMALL: f32 = 12.5;
 pub const F_CAPTION: f32 = 11.0;
 pub const F_MONO: f32 = 12.0;
 
+/// 全局「减少动态效果」开关（由 App 每帧同步）；控件据此跳过过渡动画。
+pub static REDUCE_MOTION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn reduce_motion() -> bool {
+    REDUCE_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }

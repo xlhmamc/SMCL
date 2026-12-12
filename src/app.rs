@@ -275,6 +275,7 @@ pub struct App {
     pub mod_detail: Option<DetailState>,
     pub confirm_action: Option<ConfirmAction>,
     pub cfg_dirty: bool,
+    pub inst_dirty: bool,
     pub busy: bool,
     /// 安装/下载共用的取消标记
     pub cancel: Arc<AtomicBool>,
@@ -321,6 +322,7 @@ impl App {
             mod_detail: None,
             confirm_action: None,
             cfg_dirty: false,
+            inst_dirty: false,
             busy: false,
             cancel: Arc::new(AtomicBool::new(false)),
             scroll_logs_to_bottom: true,
@@ -874,8 +876,15 @@ impl App {
             self.ensure_icon(ctx, &key, &bytes);
         }
 
-        if self.cfg_dirty && !ctx.input(|i| i.pointer.any_down()) {
+        let dragging = ctx.input(|i| i.pointer.any_down());
+        if self.cfg_dirty && !dragging {
             self.save_cfg();
+        }
+        if self.inst_dirty && !dragging {
+            self.inst_dirty = false;
+            let root = self.cfg.minecraft_root.clone();
+            let name = self.inst.name.clone();
+            crate::services::config::save_instance_config(&root, &name, &self.inst.cfg);
         }
         if repaint {
             ctx.request_repaint();
@@ -1126,6 +1135,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
+        crate::theme::REDUCE_MOTION.store(self.cfg.reduce_motion, std::sync::atomic::Ordering::Relaxed);
         self.drain_events(ctx);
         self.top_bar(ui);
         self.bottom_nav(ui);
@@ -1133,6 +1143,11 @@ impl eframe::App for App {
 
         // 弹窗（在页面之上）
         crate::pages::dialogs::ui(self, ctx);
+
+        // 背景几何呼吸需要持续重绘（约 12fps；窗口失焦或关闭动态效果时停止）
+        if !self.cfg.reduce_motion && ctx.input(|i| i.focused) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
 
         // 点击光效（前景层，不拦截输入）
         if !self.cfg.reduce_motion {

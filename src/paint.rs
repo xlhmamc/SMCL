@@ -225,11 +225,11 @@ pub fn background(painter: &Painter, rect: Rect, time: f64, reduce_motion: bool)
         let mut col = 0;
         while gx <= rect.right() + cell {
             let h = hash01((row as u32) * 7919 + (col as u32) * 104_729);
-            if h > 0.72 {
+            if h > 0.86 {
                 let s = 7.0;
                 clip.line_segment([Pos2::new(gx - s, gy), Pos2::new(gx + s, gy)], cross);
                 clip.line_segment([Pos2::new(gx, gy - s), Pos2::new(gx, gy + s)], cross);
-            } else if h < 0.16 {
+            } else if h < 0.10 {
                 clip.circle_filled(Pos2::new(gx + 18.0, gy + 24.0), 1.6, dot);
             }
             gx += cell;
@@ -261,8 +261,8 @@ pub fn background(painter: &Painter, rect: Rect, time: f64, reduce_motion: bool)
     let horizon = rect.top() + rect.height() * 0.58;
     let vanish = Pos2::new(rect.center().x, horizon);
     let persp = Stroke::new(1.0, Color32::from_white_alpha(22));
-    for i in 0..16 {
-        let fx = rect.left() + rect.width() * (i as f32 / 15.0);
+    for i in 0..11 {
+        let fx = rect.left() + rect.width() * (i as f32 / 10.0);
         clip.line_segment(
             [Pos2::new(fx, rect.bottom()), vanish],
             persp,

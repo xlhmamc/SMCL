@@ -186,9 +186,12 @@ pub fn button(ui: &mut Ui, b: Btn) -> bool {
 
     let id = resp.id;
     let pressed = resp.is_pointer_button_down_on() && b.enabled;
-    let t = ui
-        .ctx()
-        .animate_bool_with_time(id.with("press"), pressed, 0.167);
+    let t = if reduce_motion() {
+        if pressed { 1.0 } else { 0.0 }
+    } else {
+        ui.ctx()
+            .animate_bool_with_time(id.with("press"), pressed, 0.167)
+    };
     let scale = 1.0 - 0.05 * t;
     let shaped = Rect::from_center_size(rect.center(), size * scale);
     let painter = ui.painter();
@@ -338,9 +341,11 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, text: &str) -> bool {
 pub fn switch(ui: &mut Ui, on: &mut bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(50.0, 26.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let t = ui
-        .ctx()
-        .animate_bool_with_time(resp.id, *on, 0.16);
+    let t = if reduce_motion() {
+        if *on { 1.0 } else { 0.0 }
+    } else {
+        ui.ctx().animate_bool_with_time(resp.id, *on, 0.16)
+    };
     let p = ui.painter();
     let track = Rect::from_center_size(rect.center(), Vec2::new(46.0, 24.0));
     let fill = mix(Color32::from_rgb(0xd8, 0xe3, 0xea), CYAN, t);
@@ -934,7 +939,11 @@ pub fn modal(
     let screen = ctx.content_rect();
     let mut closed = false;
 
-    let anim = ctx.animate_bool_with_time(Id::new(spec.id).with("enter"), true, 0.333);
+    let anim = if reduce_motion() {
+        1.0
+    } else {
+        ctx.animate_bool_with_time(Id::new(spec.id).with("enter"), true, 0.333)
+    };
     let offset = Vec2::new(0.0, 24.0 * (1.0 - anim));
 
     let width = spec.width.min(screen.width() - 40.0);

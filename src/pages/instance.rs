@@ -227,7 +227,8 @@ fn game_config(app: &mut App, ui: &mut Ui) {
 }
 
 fn save_instance(app: &mut App) {
-    config::save_instance_config(&app.cfg.minecraft_root, &app.inst.name.clone(), &app.inst.cfg);
+    // 拖动滑杆时先标记，帧末指针抬起后再落盘，避免每帧写文件
+    app.inst_dirty = true;
 }
 
 fn mod_manager(app: &mut App, ui: &mut Ui) {
