@@ -35,9 +35,9 @@
 | --- | --- |
 | ![Java](docs/screenshots/java.png) | ![整合包](docs/screenshots/modpack.png) |
 
-| 资源包管理 | 实例维护 / 整合包操作 |
+| 资源包管理 | 导入的整合包已进入游戏 |
 | --- | --- |
-| ![资源包](docs/screenshots/resources.png) | ![维护](docs/screenshots/instance-mods.png) |
+| ![资源包](docs/screenshots/resources.png) | ![整合包运行](docs/screenshots/modpack-running.png) |
 
 | 运行中（游戏已进入主菜单） | 外置登录弹窗 |
 | --- | --- |

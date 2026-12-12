@@ -142,6 +142,11 @@ pub fn scan_all(minecraft_root: &str) -> Vec<JavaInfo> {
         scan_dir(&root, exe, 0, &mut found, &mut seen);
     }
 
+    // 启动器自己下载的运行时（runtime/ 目录）
+    for exe_path in crate::services::java_dl::installed_runtimes() {
+        try_add(&exe_path, &mut found, &mut seen);
+    }
+
     found.sort_by(|a, b| a.path.cmp(&b.path));
     found
 }
