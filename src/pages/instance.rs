@@ -14,8 +14,24 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
         .unwrap_or_else(|| "未选择实例".to_owned());
 
     ui.horizontal(|ui| {
+        // 实例标识块：白底圆角 + 青色方块，与账户头像同一视觉家族
+        let (tile, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
+        ui.painter().rect(
+            tile,
+            egui::CornerRadius::same(11),
+            Color32::WHITE,
+            egui::Stroke::new(1.0, LINE),
+            egui::StrokeKind::Inside,
+        );
+        widgets::nav_icon(
+            ui.painter(),
+            tile.shrink(9.0),
+            widgets::NavIcon::Instance,
+            true,
+        );
+        ui.add_space(10.0);
         ui.vertical(|ui| {
-            widgets::galley(ui, &instance, 24.0, NAVY, true, 420.0);
+            widgets::galley(ui, &instance, 22.0, NAVY, true, 420.0);
             widgets::galley(
                 ui,
                 &format!(

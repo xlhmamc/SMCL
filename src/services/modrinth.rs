@@ -69,6 +69,18 @@ pub struct SearchPage {
 }
 
 pub fn search(query: &str, mc_version: &str, loader: &str, offset: i32, limit: i32) -> Result<SearchPage, String> {
+    search_sorted(query, mc_version, loader, offset, limit, 0)
+}
+
+/// `sort`: 0=下载量 1=最近更新（Modrinth index 参数）。
+pub fn search_sorted(
+    query: &str,
+    mc_version: &str,
+    loader: &str,
+    offset: i32,
+    limit: i32,
+    sort: usize,
+) -> Result<SearchPage, String> {
     let facets = if loader.eq_ignore_ascii_case("vanilla") {
         format!("[[\"versions:{mc_version}\"]]")
     } else {
@@ -77,12 +89,36 @@ pub fn search(query: &str, mc_version: &str, loader: &str, offset: i32, limit: i
             loader.to_lowercase()
         )
     };
-    let url = format!(
-        "{API}/search?query={}&facets={}&limit={limit}&offset={offset}&index=downloads",
+    let index = if sort == 1 { "updated" } else { "downloads" };
+    let query_part = format!(
+        "search?query={}&facets={}&limit={limit}&offset={offset}&index={index}",
         urlencode(query),
         urlencode(&facets)
     );
-    let v = http::get_json(&url)?;
+    // 官方 API 在部分网络下会连接超时：重试一次后回退 MCIM 镜像
+    let mut v = None;
+    let mut last = String::new();
+    for root in [API, MIRROR_API] {
+        let url = format!("{root}/{query_part}");
+        for attempt in 0..2 {
+            match http::get_json_quick(&url) {
+                Ok(value) => {
+                    v = Some(value);
+                    break;
+                }
+                Err(e) => {
+                    last = e;
+                    if attempt == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                }
+            }
+        }
+        if v.is_some() {
+            break;
+        }
+    }
+    let v = v.ok_or(last)?;
     let total = v.get("total_hits").and_then(|x| x.as_i64()).unwrap_or(0);
     let mut hits = Vec::new();
     if let Some(list) = v.get("hits").and_then(|x| x.as_array()) {
@@ -350,7 +386,7 @@ pub fn local_project_ids(mods_dir: &Path, hashes: &[String]) -> HashSet<String> 
     let Ok(text) = serde_json::to_string(&body) else {
         return out;
     };
-    let Ok(resp) = http::post_json(&format!("{API}/version_files"), &text) else {
+    let Ok(resp) = http::post_json_quick(&format!("{API}/version_files"), &text) else {
         return out;
     };
     let Ok(v) = serde_json::from_str::<Value>(&resp) else {

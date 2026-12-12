@@ -112,6 +112,8 @@ pub enum Dialog {
 }
 
 pub struct Docker {
+    /// 仅显示未安装的版本
+    pub only_installed_filter: usize, // 0=全部 1=未安装
     pub mc: Vec<ManifestItem>,
     pub mc_filter: String,
     pub mc_selected: Option<String>,
@@ -143,11 +145,18 @@ impl Default for Docker {
             progress: 0.0,
             status: String::new(),
             status_error: false,
+            only_installed_filter: 0,
         }
     }
 }
 
 pub struct Browser {
+    /// 排序：0=下载量 1=最近更新
+    pub sort: usize,
+    /// 当前实例已安装的 Modrinth 项目 id
+    pub installed: std::collections::HashSet<String>,
+    /// 首次进入模组页时自动拉一次推荐列表
+    pub auto_started: bool,
     pub query: String,
     pub hits: Vec<BrowseHit>,
     pub total: i64,
@@ -160,6 +169,9 @@ pub struct Browser {
 impl Default for Browser {
     fn default() -> Self {
         Self {
+            sort: 0,
+            installed: std::collections::HashSet::new(),
+            auto_started: false,
             query: String::new(),
             hits: Vec::new(),
             total: 0,
@@ -233,10 +245,10 @@ pub enum Event {
     ModGroups(String, Vec<modrinth::VersionGroup>),
     ModInstalled(Result<String, String>),
     Icon(String, Vec<u8>),
-    Mods(Vec<ModRow>, CompatReport),
+    Mods(Vec<ModRow>, CompatReport, std::collections::HashSet<String>),
     GameExit(i32),
     Toast(String),
-    Launched(u32),
+    Launched(std::sync::Arc<std::sync::Mutex<std::process::Child>>, u32),
     LoginOk(String, String, String, String),
     LoginFailed(String),
 }
@@ -281,6 +293,13 @@ pub struct App {
     pub cancel: Arc<AtomicBool>,
     pub scroll_logs_to_bottom: bool,
     pub account_busy: bool,
+    /// 日志过滤词与自动滚动
+    pub log_filter: String,
+    pub log_follow: bool,
+    /// 控制台排版缓存：(行数, 过滤词, 精简, 宽度, galley)
+    pub log_cache: Option<(usize, String, bool, i32, std::sync::Arc<egui::Galley>)>,
+    /// 游戏开始时间（本地时间秒），用于运行计时
+    pub run_started: Option<f64>,
 }
 
 impl App {
@@ -327,6 +346,10 @@ impl App {
             cancel: Arc::new(AtomicBool::new(false)),
             scroll_logs_to_bottom: true,
             account_busy: false,
+            log_filter: String::new(),
+            log_follow: true,
+            log_cache: None,
+            run_started: None,
         };
 
         app.log_line(LogLine::launcher("Okaerinasai, Sensei!"));
@@ -521,26 +544,50 @@ impl App {
         let mods_dir = self.cfg.mods_dir(&name);
         let versions_dir = PathBuf::from(&root).join("versions").join(&name);
         let tx = self.tx.clone();
-        let isolated = self.cfg.isolated();
         std::thread::spawn(move || {
-            let dir = if isolated { mods_dir } else { mods_dir };
-            let entries = mods::list(&dir);
+            let entries = mods::list(&mods_dir);
+            // 计算 SHA1，一次性向 Modrinth 反查 project_id（用于图标与「已安装」标记）
+            let mut hashes = Vec::new();
+            let mut by_hash = HashMap::new();
+            for e in &entries {
+                if let Some(h) = mods::jar_sha1(&e.path) {
+                    hashes.push(h.clone());
+                    by_hash.insert(h, e.path.clone());
+                }
+            }
+            let projects = modrinth::projects_for_hashes(&hashes);
+            let mut installed = std::collections::HashSet::new();
+            let mut path_to_project: HashMap<PathBuf, String> = HashMap::new();
+            for (hash, pid) in &projects {
+                installed.insert(pid.clone());
+                if let Some(path) = by_hash.get(hash) {
+                    path_to_project.insert(path.clone(), pid.clone());
+                }
+            }
             let mut rows = Vec::new();
             for e in entries {
-                let infos = mods::read_fabric_infos(&e.path);
-                let project_id = String::new();
-                let _ = infos;
+                let pid = path_to_project.get(&e.path).cloned().unwrap_or_default();
                 rows.push(ModRow {
                     file_name: e.file_name,
                     path: e.path,
                     enabled: e.enabled,
                     size: e.size,
-                    project_id,
+                    project_id: pid,
                     icon: None,
                 });
             }
-            let compat = mods::check_compat(&versions_dir, &name, &dir);
-            crate::app::emit(&tx, Event::Mods(rows, compat));
+            let compat = mods::check_compat(&versions_dir, &name, &mods_dir);
+            crate::app::emit(&tx, Event::Mods(rows, compat, installed));
+
+            // 图标（走本地缓存，缺失才下载）
+            let icon_root = PathBuf::from(&root);
+            for (hash, pid) in projects {
+                if let Some(path) = by_hash.get(&hash) {
+                    if let Some(bytes) = mods::icon_bytes(&icon_root, path, &pid) {
+                        crate::app::emit(&tx, Event::Icon(format!("mod:{pid}"), bytes));
+                    }
+                }
+            }
         });
     }
 
@@ -785,9 +832,10 @@ impl App {
                 Event::Icon(key, bytes) => {
                     self.pending_icons.push((key, bytes));
                 }
-                Event::Mods(rows, compat) => {
+                Event::Mods(rows, compat, installed) => {
                     self.inst.mods = rows;
                     self.inst.compat = compat;
+                    self.browser.installed = installed;
                     // 为本地模组补图标
                     let root = PathBuf::from(&self.cfg.minecraft_root);
                     let entries: Vec<(String, PathBuf, String)> = self
@@ -822,6 +870,11 @@ impl App {
                 Event::GameExit(code) => {
                     self.launching = false;
                     self.game = None;
+                    self.run_started = None;
+                    if self.cfg.game_launch_behavior_index == 1 {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
                     if code == 0 {
                         self.log("游戏进程已退出，退出代码: 0");
                     } else {
@@ -859,8 +912,10 @@ impl App {
                     }
                     self.log_error(format!("外置登录失败：{message}"));
                 }
-                Event::Launched(pid) => {
+                Event::Launched(child, pid) => {
                     self.launching = true;
+                    self.game = Some(crate::services::launch::RunningGame { child, pid });
+                    self.run_started = Some(ctx.input(|i| i.time));
                     self.page = Page::Home;
                     self.log_line(LogLine::new(
                         format!("游戏进程已启动，PID = {pid}"),
@@ -899,31 +954,50 @@ impl App {
             .inner_margin(egui::Margin {
                 left: 24,
                 right: 24,
-                top: 12,
-                bottom: 10,
+                top: 10,
+                bottom: 8,
             });
         egui::Panel::top("smcl_topbar")
             .frame(frame)
-            .exact_size(74.0)
+            .exact_size(76.0)
             .show(ui, |ui| {
                 let rect = ui.max_rect();
                 paint::top_bar_triangles(ui.painter(), rect.expand2(Vec2::new(24.0, 12.0)));
+                // 顶栏底部细阴影线
+                ui.painter().line_segment(
+                    [rect.left_bottom(), rect.right_bottom()],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x2d, 0x4c, 0x72, 0x14)),
+                );
                 ui.horizontal(|ui| {
+                    // 品牌标志（全程序唯一）
                     if let Some(logo) = &self.logo {
-                        let h = 40.0;
+                        let h = 38.0;
                         let w = h * (logo.resolution()[0] as f32 / logo.resolution()[1] as f32);
                         ui.add(egui::Image::new((logo.id(), Vec2::new(w, h))));
-                        ui.add_space(10.0);
                     } else {
                         widgets::galley(ui, "SMCL", 22.0, NAVY, true, f32::INFINITY);
-                        ui.add_space(10.0);
                     }
+                    ui.add_space(12.0);
+                    // 分隔线
+                    let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, 34.0), Sense::hover());
+                    ui.painter().rect_filled(sep, egui::CornerRadius::ZERO, LINE);
+                    ui.add_space(12.0);
+                    // 当前栏目标题（子页面只换标题，不重复品牌标志）
                     ui.vertical(|ui| {
-                        ui.add_space(2.0);
+                        ui.add_space(6.0);
+                        let title = self.page.title();
+                        let r = widgets::galley(ui, title, F_HEAD, NAVY, true, 200.0);
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(r.left(), r.bottom() + 5.0),
+                                Pos2::new(r.left() + r.width() * 0.62, r.bottom() + 5.0),
+                            ],
+                            Stroke::new(3.0, alpha(YELLOW_LINE, 0.94)),
+                        );
                         widgets::galley(
                             ui,
                             "Schale Minecraft Launcher",
-                            11.5,
+                            F_CAPTION,
                             MUTED_SOFT,
                             false,
                             f32::INFINITY,
@@ -931,19 +1005,23 @@ impl App {
                     });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // 账户入口
-                        let label = format!("{}  ▼", self.selected_account_name());
-                        if widgets::button(ui, Btn::new(&label, BtnKind::Secondary).h(40.0).angle(10.0)) {
+                        let account = self.cfg.selected_account().cloned();
+                        let (name, kind) = match &account {
+                            Some(a) => (
+                                a.username.clone(),
+                                if a.is_offline() { "离线账户" } else { "外置登录" }.to_owned(),
+                            ),
+                            None => ("未登录账号".to_owned(), "点击添加账户".to_owned()),
+                        };
+                        if widgets::account_chip(ui, &name, &kind) {
                             self.page = Page::Accounts;
                         }
-                        ui.add_space(2.0);
-                        widgets::galley(
+                        ui.add_space(4.0);
+                        widgets::badge(
                             ui,
                             &format!("v{}", env!("CARGO_PKG_VERSION")),
-                            11.0,
-                            MUTED_SOFT,
-                            false,
-                            f32::INFINITY,
+                            CHIP_BG,
+                            MUTED,
                         );
                     });
                 });
@@ -1081,11 +1159,11 @@ impl App {
             f.layout(
                 text.clone(),
                 font(F_SMALL),
-                INK,
+                alpha(Color32::WHITE, alpha_f),
                 screen.width() * 0.6,
             )
         });
-        let w = galley.size().x + 34.0;
+        let w = galley.size().x + 64.0;
         let h = galley.size().y + 22.0;
         let rect = Rect::from_min_size(
             Pos2::new(screen.center().x - w * 0.5, screen.bottom() - h - 96.0),
@@ -1107,8 +1185,25 @@ impl App {
             egui::CornerRadius::ZERO,
             alpha(CYAN, alpha_f),
         );
+        painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(rect.left() + 12.0, rect.center().y - 9.0),
+                Vec2::splat(18.0),
+            ),
+            egui::CornerRadius::same(9),
+            alpha(CYAN, alpha_f),
+        );
+        widgets::glyph(
+            &painter,
+            Rect::from_min_size(
+                Pos2::new(rect.left() + 12.0, rect.center().y - 9.0),
+                Vec2::splat(18.0),
+            ),
+            widgets::Icon::Check,
+            alpha(NAVY, alpha_f),
+        );
         painter.galley(
-            rect.min + Vec2::new(17.0, 11.0),
+            rect.min + Vec2::new(44.0, (h - galley.size().y) * 0.5),
             galley,
             alpha(Color32::WHITE, alpha_f),
         );
@@ -1136,6 +1231,45 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
         crate::theme::REDUCE_MOTION.store(self.cfg.reduce_motion, std::sync::atomic::Ordering::Relaxed);
+
+        // 记住窗口尺寸（去抖：仅尺寸变化且指针已抬起时写入）
+        let screen = ctx.input(|i| i.content_rect().size());
+        if (screen.x - self.cfg.window_width).abs() > 2.0
+            || (screen.y - self.cfg.window_height).abs() > 2.0
+        {
+            self.cfg.window_width = screen.x;
+            self.cfg.window_height = screen.y;
+            self.mark_dirty();
+        }
+
+        // 快捷键
+        let (f5, ctrl_l, ctrl_1_4) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::F5),
+                i.modifiers.command && i.key_pressed(egui::Key::L),
+                (1..=4).find(|n| i.modifiers.command && i.key_pressed(digit_key(*n))),
+            )
+        });
+        if f5 {
+            self.refresh_versions();
+            self.toast("已刷新版本与 Java");
+            self.refresh_java();
+        }
+        if ctrl_l {
+            self.start_launch(ctx);
+        }
+        if let Some(n) = ctrl_1_4 {
+            self.page = match n {
+                1 => Page::Home,
+                2 => Page::Download,
+                3 => Page::Instance,
+                _ => Page::Settings,
+            };
+            if self.page == Page::Instance {
+                self.ensure_instance_loaded();
+            }
+        }
+
         self.drain_events(ctx);
         self.top_bar(ui);
         self.bottom_nav(ui);
@@ -1143,6 +1277,10 @@ impl eframe::App for App {
 
         // 弹窗（在页面之上）
         crate::pages::dialogs::ui(self, ctx);
+
+        if self.launching {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
 
         // 背景几何呼吸需要持续重绘（约 12fps；窗口失焦或关闭动态效果时停止）
         if !self.cfg.reduce_motion && ctx.input(|i| i.focused) {
@@ -1197,5 +1335,14 @@ impl App {
                 ui.available_width(),
             );
         }
+    }
+}
+
+fn digit_key(n: usize) -> egui::Key {
+    match n {
+        1 => egui::Key::Num1,
+        2 => egui::Key::Num2,
+        3 => egui::Key::Num3,
+        _ => egui::Key::Num4,
     }
 }

@@ -63,7 +63,13 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
 
     match app.dl_tab {
         DlTab::Minecraft => minecraft(app, ui),
-        DlTab::Mods => mod_browser(app, ui),
+        DlTab::Mods => {
+            if !app.browser.auto_started && app.selected_version.is_some() {
+                app.browser.auto_started = true;
+                search_mods(app, true);
+            }
+            mod_browser(app, ui)
+        }
         DlTab::Java => java_tab(app, ui),
         DlTab::Packs => packs_tab(app, ui),
     }
@@ -87,7 +93,9 @@ fn minecraft(app: &mut App, ui: &mut Ui) {
 }
 
 fn version_list(app: &mut App, ui: &mut Ui) {
+    let page_h = ui.available_height();
     widgets::panel(ui, |ui| {
+        ui.set_min_height((page_h - 36.0).max(340.0));
         ui.horizontal(|ui| {
             widgets::galley(ui, "Minecraft 正式版", F_HEAD, NAVY, true, f32::INFINITY);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -105,14 +113,43 @@ fn version_list(app: &mut App, ui: &mut Ui) {
         }
         ui.add_space(6.0);
 
+        // 筛选 chip：全部 / 未安装
+        ui.horizontal(|ui| {
+            if widgets::chip(ui, "全部版本", app.docker.only_installed_filter == 0) {
+                app.docker.only_installed_filter = 0;
+            }
+            if widgets::chip(ui, "仅未安装", app.docker.only_installed_filter == 1) {
+                app.docker.only_installed_filter = 1;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                widgets::galley(
+                    ui,
+                    &format!("{} 个实例", app.versions.len()),
+                    F_CAPTION,
+                    MUTED_SOFT,
+                    false,
+                    f32::INFINITY,
+                );
+            });
+        });
+        ui.add_space(6.0);
+
         let needle = app.docker.mc_filter.trim().to_lowercase();
-        let items: Vec<(String, String)> = app
+        let installed: Vec<String> = app.versions.clone();
+        let items: Vec<(String, String, bool)> = app
             .docker
             .mc
             .iter()
             .filter(|v| needle.is_empty() || v.id.to_lowercase().contains(&needle))
+            .filter(|v| {
+                app.docker.only_installed_filter == 0
+                    || !installed.iter().any(|i| i == &v.id)
+            })
             .take(400)
-            .map(|v| (v.id.clone(), v.release_time.clone()))
+            .map(|v| {
+                let present = installed.iter().any(|i| i == &v.id);
+                (v.id.clone(), v.release_time.clone(), present)
+            })
             .collect();
 
         if items.is_empty() {
@@ -128,15 +165,17 @@ fn version_list(app: &mut App, ui: &mut Ui) {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                for (id, time) in items {
+                for (id, time, present) in items {
                     let selected = app.docker.mc_selected.as_deref() == Some(id.as_str());
-                    let (resp, _) = widgets::list_row(ui, 44.0, selected, |ui| {
+                    let (resp, _) = widgets::list_row(ui, 46.0, selected, |ui| {
                         widgets::galley(ui, &id, 15.0, NAVY, true, 150.0);
                         ui.add_space(8.0);
                         widgets::galley(ui, &short_date(&time), F_CAPTION, MUTED_SOFT, false, 80.0);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if selected {
                                 widgets::badge(ui, "已选中", CYAN, NAVY);
+                            } else if present {
+                                widgets::badge(ui, "已安装", Color32::from_rgb(0xe3, 0xf6, 0xea), OK_TEXT);
                             }
                         });
                     });
@@ -290,7 +329,29 @@ fn install_config(app: &mut App, ui: &mut Ui) {
         ) {
             start_install(app);
         }
-        app.progress_bar(ui);
+        if app.docker.installing || app.busy {
+            ui.add_space(6.0);
+            widgets::progress_labelled(ui, app.docker.progress, &app.docker.status);
+        } else if !app.docker.status.is_empty() {
+            widgets::error_text(
+                ui,
+                if app.docker.status_error {
+                    &app.docker.status
+                } else {
+                    ""
+                },
+            );
+            if !app.docker.status_error {
+                widgets::galley(
+                    ui,
+                    &app.docker.status,
+                    F_CAPTION,
+                    MUTED,
+                    false,
+                    ui.available_width(),
+                );
+            }
+        }
     });
 }
 
@@ -549,6 +610,12 @@ fn mod_browser(app: &mut App, ui: &mut Ui) {
     widgets::panel(ui, |ui| {
         let pages = app.browser.pages;
         let page = app.browser.page;
+        let mut sort = app.browser.sort;
+        if widgets::segmented(ui, &["下载量", "最近更新"], &mut sort, 170.0) {
+            app.browser.sort = sort;
+            search_mods_page(app, 1);
+        }
+        ui.add_space(6.0);
         widgets::panel_header(ui, "Modrinth 结果", |ui| {
             let next_ok = page < pages && !app.browser.loading;
             if widgets::button(
@@ -582,14 +649,19 @@ fn mod_browser(app: &mut App, ui: &mut Ui) {
         });
         ui.add_space(6.0);
         if !app.browser.status.is_empty() {
-            widgets::galley(
-                ui,
-                &app.browser.status,
-                F_CAPTION,
-                MUTED,
-                false,
-                ui.available_width(),
-            );
+            ui.horizontal(|ui| {
+                if app.browser.loading {
+                    widgets::spinner(ui, 14.0, MUTED);
+                }
+                widgets::galley(
+                    ui,
+                    &app.browser.status,
+                    F_CAPTION,
+                    MUTED,
+                    false,
+                    ui.available_width() - 22.0,
+                );
+            });
         }
         ui.add_space(6.0);
 
@@ -616,6 +688,7 @@ fn mod_browser(app: &mut App, ui: &mut Ui) {
                     .collect();
                 for (pid, title, desc, author, downloads, icon) in hits {
                     let row_w = ui.available_width();
+                    let installed = app.browser.installed.contains(&pid);
                     let (resp, _) = widgets::list_row(ui, 74.0, false, |ui| {
                         // 图标
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
@@ -654,6 +727,14 @@ fn mod_browser(app: &mut App, ui: &mut Ui) {
                             {
                                 open_detail(app, &pid);
                             }
+                            if installed {
+                                widgets::badge(
+                                    ui,
+                                    "已安装",
+                                    Color32::from_rgb(0xe3, 0xf6, 0xea),
+                                    OK_TEXT,
+                                );
+                            }
                         });
                     });
                     if resp.clicked() {
@@ -662,13 +743,17 @@ fn mod_browser(app: &mut App, ui: &mut Ui) {
                     ui.add_space(4.0);
                 }
                 if app.browser.hits.is_empty() && !app.browser.loading {
+                    ui.add_space(18.0);
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(320.0, 22.0), Sense::hover());
+                    crate::paint::motif_quartet(ui.painter(), r);
+                    ui.add_space(8.0);
                     widgets::galley(
                         ui,
                         "没有结果。可点击「推荐」浏览该实例可用的热门模组。",
                         F_SMALL,
                         MUTED_SOFT,
                         false,
-                        400.0,
+                        460.0,
                     );
                 }
             });
@@ -723,13 +808,14 @@ fn search_mods_page(app: &mut App, page: i32) {
     let mc = system::base_version_of(&app.cfg.minecraft_root, &instance)
         .unwrap_or_else(|| instance.clone());
     let query = app.browser.query.clone();
+    let sort = app.browser.sort;
     let offset = (page - 1) * 20;
     app.browser.loading = true;
     app.browser.page = page;
     app.browser.status = format!("正在获取第 {page} 页...");
     let tx = app.tx.clone();
     std::thread::spawn(move || {
-        let result = modrinth::search(&query, &mc, loader, offset, 20)
+        let result = modrinth::search_sorted(&query, &mc, loader, offset, 20, sort)
             .map(|p| (p.hits, p.total));
         crate::app::emit(&tx, Event::Search(result));
     });

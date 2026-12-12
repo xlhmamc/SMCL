@@ -21,6 +21,44 @@ fn agent() -> &'static ureq::Agent {
     })
 }
 
+/// API 专用 agent：短超时，避免偶发连接挂起把界面拖住。
+fn api_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        let cfg = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(25)))
+            .timeout_connect(Some(Duration::from_secs(12)))
+            .timeout_per_read(Some(Duration::from_secs(20)))
+            .user_agent(USER_AGENT)
+            .build();
+        cfg.into()
+    })
+}
+
+pub fn get_json_quick(url: &str) -> Result<serde_json::Value, String> {
+    let resp = api_agent()
+        .get(url)
+        .call()
+        .map_err(|e| format!("{url}: {e}"))?;
+    let text = resp
+        .into_body()
+        .read_to_string()
+        .map_err(|e| format!("{url}: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("{url}: JSON 解析失败: {e}"))
+}
+
+pub fn post_json_quick(url: &str, body: &str) -> Result<String, String> {
+    let resp = api_agent()
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .send(body)
+        .map_err(|e| format!("{url}: {e}"))?;
+    resp.into_body()
+        .read_to_string()
+        .map_err(|e| format!("{url}: {e}"))
+}
+
 pub fn get_string(url: &str) -> Result<String, String> {
     let resp = agent().get(url).call().map_err(|e| format!("{url}: {e}"))?;
     resp.into_body()

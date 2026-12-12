@@ -108,6 +108,8 @@ pub struct Btn<'a> {
     pub enabled: bool,
     pub font_size: f32,
     pub bold: bool,
+    pub icon: Option<Icon>,
+    pub busy: bool,
 }
 
 impl<'a> Btn<'a> {
@@ -121,7 +123,17 @@ impl<'a> Btn<'a> {
             enabled: true,
             font_size: F_BODY,
             bold: true,
+            icon: None,
+            busy: false,
         }
+    }
+    pub fn icon(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+    pub fn busy(mut self, busy: bool) -> Self {
+        self.busy = busy;
+        self
     }
     pub fn h(mut self, h: f32) -> Self {
         self.height = h;
@@ -175,7 +187,11 @@ pub fn button(ui: &mut Ui, b: Btn) -> bool {
         .size()
         .x;
     let pad = if matches!(b.kind, BtnKind::Ghost) { 10.0 } else { 26.0 };
-    let w = b.width.unwrap_or(text_w + pad).max(56.0);
+    let icon_w = if b.icon.is_some() { b.font_size + 8.0 } else { 0.0 };
+    let w = b
+        .width
+        .unwrap_or(text_w + pad + icon_w)
+        .max(56.0);
     let size = Vec2::new(w, b.height);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = if b.enabled {
@@ -193,7 +209,14 @@ pub fn button(ui: &mut Ui, b: Btn) -> bool {
             .animate_bool_with_time(id.with("press"), pressed, 0.167)
     };
     let scale = 1.0 - 0.05 * t;
-    let shaped = Rect::from_center_size(rect.center(), size * scale);
+    let lift = if resp.hovered() && b.enabled && reduce_motion() {
+        0.0
+    } else if resp.hovered() && b.enabled {
+        -1.0
+    } else {
+        0.0
+    };
+    let shaped = Rect::from_center_size(rect.center() + Vec2::new(0.0, lift), size * scale);
     let painter = ui.painter();
 
     match b.kind {
@@ -250,17 +273,36 @@ pub fn button(ui: &mut Ui, b: Btn) -> bool {
     } else {
         DISABLED_TEXT
     };
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        b.label,
-        font(b.font_size),
-        color,
-    );
+    // 图标 + 文字整体居中，图标不压字
+    let content_w = text_w + icon_w;
+    let left = rect.center().x - content_w * 0.5;
+    let cy = rect.center().y + lift;
+    if let Some(icon) = b.icon {
+        if b.busy {
+            spinner_at(
+                ui.painter(),
+                Pos2::new(left + b.font_size * 0.46, cy),
+                b.font_size * 0.34,
+                color,
+            );
+        } else {
+            let ir = Rect::from_center_size(
+                Pos2::new(left + b.font_size * 0.46, cy),
+                Vec2::splat(b.font_size * 0.95),
+            );
+            glyph(ui.painter(), ir, icon, color);
+        }
+    }
+    let (text_pos, anchor) = if b.icon.is_some() {
+        (Pos2::new(left + icon_w, cy), Align2::LEFT_CENTER)
+    } else {
+        (Pos2::new(rect.center().x, cy), Align2::CENTER_CENTER)
+    };
+    painter.text(text_pos, anchor, b.label, font(b.font_size), color);
     if b.bold {
         painter.text(
-            rect.center() + Vec2::new(0.6, 0.0),
-            Align2::CENTER_CENTER,
+            text_pos + Vec2::new(0.6, 0.0),
+            anchor,
             b.label,
             font(b.font_size),
             color,
@@ -715,7 +757,10 @@ pub fn panel(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Response {
         .inner_margin(Vec2::new(14.0, 12.0));
     frame
         .show(ui, |ui| {
-            ui.set_max_width((w - 28.0).max(80.0));
+            // 内容至少占满面板宽度，避免富文本较短的面板缩成窄条
+            let inner_w = (w - 28.0).max(80.0);
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
             add(ui);
         })
         .response
@@ -750,17 +795,40 @@ pub fn list_row(
     selected: bool,
     add: impl FnOnce(&mut Ui),
 ) -> (Response, Rect) {
+    list_row_styled(ui, height, selected, false, add)
+}
+
+/// 带可选强调（左侧细青边+浅底）的列表行。
+pub fn list_row_styled(
+    ui: &mut Ui,
+    height: f32,
+    selected: bool,
+    accent: bool,
+    add: impl FnOnce(&mut Ui),
+) -> (Response, Rect) {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let p = ui.painter();
     let fill = if selected {
-        Color32::from_rgb(0xe8, 0xf7, 0xff)
+        ROW_SELECTED
     } else if resp.hovered() {
-        Color32::from_rgb(0xf6, 0xfb, 0xff)
+        ROW_HOVER
+    } else if accent {
+        Color32::from_rgb(0xfb, 0xfd, 0xff)
     } else {
         PAPER
     };
+    // 悬停时下方轻微投影，形成「抬起」感
+    if resp.hovered() || selected {
+        p.rect(
+            rect.translate(Vec2::new(0.0, 2.0)).shrink2(Vec2::new(3.0, 0.0)),
+            egui::CornerRadius::same(R_SM),
+            Color32::from_rgba_unmultiplied(0x2d, 0x4c, 0x72, 0x12),
+            Stroke::NONE,
+            StrokeKind::Inside,
+        );
+    }
     p.rect(
         rect,
         egui::CornerRadius::same(R_SM),
@@ -867,6 +935,31 @@ pub fn badge(ui: &mut Ui, text: &str, fill: Color32, color: Color32) {
         font(F_CAPTION),
         color,
     );
+}
+
+/// 带标签的进度条：左侧阶段说明，右侧百分比。
+pub fn progress_labelled(ui: &mut Ui, pct: f32, label: &str) {
+    let full = ui.available_width();
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new((full - 52.0).max(80.0), 18.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                galley(
+                    ui,
+                    label,
+                    F_CAPTION,
+                    MUTED,
+                    false,
+                    (full - 52.0).max(80.0),
+                );
+            },
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            galley(ui, &format!("{pct:.0}%"), F_CAPTION, NAVY, true, 46.0);
+        });
+    });
+    progress(ui, pct, 7.0);
 }
 
 /// 进度条（青蓝填充、浅灰轨道）。
@@ -1105,6 +1198,484 @@ pub fn modal(
         },
         panel,
     )
+}
+
+// ---------------------------------------------------------------- 图标与指示器
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Play,
+    Stop,
+    Refresh,
+    Search,
+    Copy,
+    Trash,
+    Folder,
+    Plus,
+    Check,
+    Close,
+    Download,
+    Info,
+    Sparkle,
+}
+
+/// 线描功能图标（与底栏浮雕图标区分：这里用于按钮内的小尺寸动作）。
+pub fn glyph(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.5 * 0.86;
+    let st = Stroke::new(1.8, color);
+    match icon {
+        Icon::Play => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    c + Vec2::new(-s * 0.55, -s * 0.85),
+                    c + Vec2::new(s * 0.85, 0.0),
+                    c + Vec2::new(-s * 0.55, s * 0.85),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Stop => {
+            painter.rect(
+                Rect::from_center_size(c, Vec2::splat(s * 1.4)),
+                egui::CornerRadius::same(2),
+                color,
+                Stroke::NONE,
+                StrokeKind::Inside,
+            );
+        }
+        Icon::Refresh => {
+            let pts: Vec<Pos2> = (0..=22)
+                .map(|i| {
+                    let a = -0.6 * std::f32::consts::PI + 1.55 * std::f32::consts::PI * (i as f32 / 22.0);
+                    c + Vec2::new(a.cos(), a.sin()) * (s * 0.78)
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts, st));
+            let tip = c + Vec2::new(0.62, -0.79) * (s * 0.78);
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    tip + Vec2::new(-s * 0.16, -s * 0.12),
+                    tip + Vec2::new(s * 0.30, -s * 0.02),
+                    tip + Vec2::new(s * 0.02, s * 0.30),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Search => {
+            painter.circle_stroke(c + Vec2::new(-s * 0.12, -s * 0.12), s * 0.62, st);
+            painter.line_segment(
+                [c + Vec2::new(s * 0.36, s * 0.36), c + Vec2::new(s * 0.82, s * 0.82)],
+                Stroke::new(2.0, color),
+            );
+        }
+        Icon::Copy => {
+            let back = Rect::from_center_size(
+                c + Vec2::new(-s * 0.24, -s * 0.24),
+                Vec2::splat(s * 1.0),
+            );
+            painter.rect_stroke(back, egui::CornerRadius::same(2), st, StrokeKind::Middle);
+            let front = Rect::from_center_size(
+                c + Vec2::new(s * 0.26, s * 0.26),
+                Vec2::splat(s * 1.0),
+            );
+            painter.rect(
+                front,
+                egui::CornerRadius::same(2),
+                PAPER,
+                st,
+                StrokeKind::Middle,
+            );
+        }
+        Icon::Trash => {
+            let body = Rect::from_center_size(c + Vec2::new(0.0, s * 0.16), Vec2::new(s * 0.98, s * 1.15));
+            painter.rect_stroke(body, egui::CornerRadius::same(2), st, StrokeKind::Middle);
+            painter.line_segment(
+                [
+                    c + Vec2::new(-s * 0.85, -s * 0.52),
+                    c + Vec2::new(s * 0.85, -s * 0.52),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    c + Vec2::new(-s * 0.28, -s * 0.85),
+                    c + Vec2::new(s * 0.28, -s * 0.85),
+                ],
+                st,
+            );
+        }
+        Icon::Folder => {
+            let body = Rect::from_center_size(c + Vec2::new(0.0, s * 0.12), Vec2::new(s * 1.5, s * 1.0));
+            painter.rect(body, egui::CornerRadius::same(2), alpha(color, 0.10), st, StrokeKind::Middle);
+            painter.line_segment(
+                [
+                    body.left_top() + Vec2::new(0.0, -s * 0.22),
+                    body.left_top() + Vec2::new(s * 0.55, -s * 0.22),
+                ],
+                st,
+            );
+        }
+        Icon::Plus => {
+            painter.line_segment(
+                [c + Vec2::new(-s * 0.8, 0.0), c + Vec2::new(s * 0.8, 0.0)],
+                Stroke::new(2.2, color),
+            );
+            painter.line_segment(
+                [c + Vec2::new(0.0, -s * 0.8), c + Vec2::new(0.0, s * 0.8)],
+                Stroke::new(2.2, color),
+            );
+        }
+        Icon::Check => {
+            painter.line_segment(
+                [c + Vec2::new(-s * 0.75, 0.05), c + Vec2::new(-s * 0.15, s * 0.6)],
+                Stroke::new(2.4, color),
+            );
+            painter.line_segment(
+                [c + Vec2::new(-s * 0.15, s * 0.6), c + Vec2::new(s * 0.8, -s * 0.6)],
+                Stroke::new(2.4, color),
+            );
+        }
+        Icon::Close => {
+            painter.line_segment(
+                [c + Vec2::new(-s * 0.7, -s * 0.7), c + Vec2::new(s * 0.7, s * 0.7)],
+                Stroke::new(2.2, color),
+            );
+            painter.line_segment(
+                [c + Vec2::new(s * 0.7, -s * 0.7), c + Vec2::new(-s * 0.7, s * 0.7)],
+                Stroke::new(2.2, color),
+            );
+        }
+        Icon::Download => {
+            painter.line_segment(
+                [c + Vec2::new(0.0, -s * 0.85), c + Vec2::new(0.0, s * 0.15)],
+                Stroke::new(2.2, color),
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    c + Vec2::new(-s * 0.45, s * 0.02),
+                    c + Vec2::new(s * 0.45, s * 0.02),
+                    c + Vec2::new(0.0, s * 0.5),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+            painter.line_segment(
+                [
+                    c + Vec2::new(-s * 0.75, s * 0.7),
+                    c + Vec2::new(-s * 0.75, s * 0.9),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    c + Vec2::new(s * 0.75, s * 0.7),
+                    c + Vec2::new(s * 0.75, s * 0.9),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    c + Vec2::new(-s * 0.75, s * 0.9),
+                    c + Vec2::new(s * 0.75, s * 0.9),
+                ],
+                st,
+            );
+        }
+        Icon::Info => {
+            painter.circle_stroke(c, s * 0.86, st);
+            painter.line_segment(
+                [c + Vec2::new(0.0, -s * 0.1), c + Vec2::new(0.0, s * 0.5)],
+                Stroke::new(2.0, color),
+            );
+            painter.circle_filled(c + Vec2::new(0.0, -s * 0.45), 1.6, color);
+        }
+        Icon::Sparkle => {
+            for (dx, dy, k) in [(0.0, 0.0, 1.0), (0.7, -0.6, 0.5), (-0.6, 0.55, 0.42)] {
+                let p = c + Vec2::new(dx, dy) * s;
+                let r = s * 0.5 * k;
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        p + Vec2::new(0.0, -r),
+                        p + Vec2::new(r * 0.35, 0.0),
+                        p + Vec2::new(0.0, r),
+                        p + Vec2::new(-r * 0.35, 0.0),
+                    ],
+                    color,
+                    Stroke::NONE,
+                ));
+            }
+        }
+    }
+}
+
+fn spinner_at(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
+    let t = painter.ctx().input(|i| i.time) as f32;
+    let start = t * 5.2;
+    let pts: Vec<Pos2> = (0..=16)
+        .map(|i| {
+            let a = start + 1.6 * std::f32::consts::PI * (i as f32 / 16.0);
+            center + Vec2::new(a.cos(), a.sin()) * radius
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, Stroke::new(2.2, color)));
+}
+
+/// 旋转指示器（异步任务进行中）。
+pub fn spinner(ui: &mut Ui, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    spinner_at(ui.painter(), rect.center(), size * 0.36, color);
+    ui.ctx().request_repaint();
+}
+
+/// 纯图标按钮（工具栏动作）。
+pub fn icon_button(ui: &mut Ui, icon: Icon, kind: BtnKind, size: f32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let t = if reduce_motion() {
+        if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 }
+    } else {
+        ui.ctx()
+            .animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), 0.167)
+    };
+    let shaped = Rect::from_center_size(
+        rect.center() + Vec2::new(0.0, if resp.hovered() { -1.0 } else { 0.0 }),
+        Vec2::splat((size - 8.0) * (1.0 - 0.05 * t)),
+    );
+    let fill = fill_for(kind, true);
+    match kind {
+        BtnKind::Ghost => {
+            if resp.hovered() {
+                paint::fill_shape(
+                    ui.painter(),
+                    paint::sheared_points(shaped.size(), 4.0, 10.0, shaped.center()),
+                    alpha(CYAN, 0.18),
+                );
+            }
+        }
+        _ => {
+            paint::skew_panel(ui.painter(), shaped, 10.0, 4.0, fill);
+        }
+    }
+    glyph(
+        ui.painter(),
+        Rect::from_center_size(shaped.center(), Vec2::splat(size * 0.66)),
+        icon,
+        INK,
+    );
+    if resp.clicked() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let time = ui.input(|i| i.time);
+            paint::with_fx(ui.ctx(), |fx| fx.spawn(p, time));
+        }
+    }
+    resp.clicked()
+}
+
+/// 账户头像：按名称散列取固定色板，首字/首字母正立。
+pub fn avatar(ui: &mut Ui, name: &str, size: f32) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    paint_avatar(ui.painter(), rect, name);
+    rect
+}
+
+/// 账户胶囊：头像 + 名称 + 下拉指示（顶栏入口）。
+pub fn account_chip(ui: &mut Ui, name: &str, kind: &str) -> bool {
+    let label_w = ui
+        .painter()
+        .layout_no_wrap(name.to_owned(), font(F_SMALL + 0.5), INK)
+        .size()
+        .x
+        .min(150.0);
+    let size = Vec2::new(label_w + 96.0, 44.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let p = ui.painter();
+    p.rect(
+        rect,
+        egui::CornerRadius::same(22),
+        if resp.hovered() {
+            Color32::from_rgb(0xe8, 0xf6, 0xfd)
+        } else {
+            BTN_PALE
+        },
+        Stroke::new(1.0, if resp.hovered() { CYAN } else { FIELD_BORDER }),
+        StrokeKind::Inside,
+    );
+    let av = Rect::from_min_size(
+        Pos2::new(rect.left() + 5.0, rect.top() + 5.0),
+        Vec2::splat(34.0),
+    );
+    // 头像（复用 avatar 的绘制逻辑，但这里使用已分配矩形）
+    paint_avatar(p, av, name);
+    p.text(
+        Pos2::new(av.right() + 9.0, rect.center().y - 6.0),
+        Align2::LEFT_CENTER,
+        &fit_text(ui, name, F_SMALL + 0.5, 150.0),
+        font(F_SMALL + 0.5),
+        INK,
+    );
+    p.text(
+        Pos2::new(av.right() + 9.0, rect.center().y + 9.0),
+        Align2::LEFT_CENTER,
+        kind,
+        font(F_CAPTION),
+        MUTED_SOFT,
+    );
+    let c = Pos2::new(rect.right() - 15.0, rect.center().y);
+    let col = MUTED;
+    p.line_segment(
+        [c + Vec2::new(-4.5, -1.8), c + Vec2::new(0.0, 2.6)],
+        Stroke::new(1.8, col),
+    );
+    p.line_segment(
+        [c + Vec2::new(0.0, 2.6), c + Vec2::new(4.5, -1.8)],
+        Stroke::new(1.8, col),
+    );
+    resp.clicked()
+}
+
+fn paint_avatar(p: &egui::Painter, rect: Rect, name: &str) {
+    let palette = [
+        (Color32::from_rgb(0xa2, 0xef, 0xff), Color32::from_rgb(0x36, 0xb7, 0xed)),
+        (Color32::from_rgb(0x9f, 0xd9, 0xf2), Color32::from_rgb(0x46, 0x7a, 0x99)),
+        (Color32::from_rgb(0xc7, 0xe7, 0xfa), Color32::from_rgb(0x5a, 0xa9, 0xdd)),
+        (Color32::from_rgb(0xff, 0xe9, 0x92), Color32::from_rgb(0xff, 0xc8, 0x2e)),
+    ];
+    let h = name.bytes().fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
+    let (top, bottom) = palette[(h as usize) % palette.len()];
+    p.rect(
+        rect,
+        egui::CornerRadius::same((rect.width() * 0.28) as u8),
+        bottom,
+        Stroke::new(1.0, alpha(NAVY, 0.18)),
+        StrokeKind::Inside,
+    );
+    p.rect_filled(
+        Rect::from_min_size(rect.min + Vec2::splat(1.0), Vec2::new(rect.width() - 2.0, rect.height() * 0.46)),
+        egui::CornerRadius::same((rect.width() * 0.26) as u8),
+        top,
+    );
+    let initial = name
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_owned());
+    p.text(
+        rect.center() + Vec2::new(0.0, 1.0),
+        Align2::CENTER_CENTER,
+        &initial,
+        font(rect.width() * 0.46),
+        Color32::WHITE,
+    );
+}
+
+/// 筛选 chip（多选/标签式筛选）。
+pub fn chip(ui: &mut Ui, text: &str, selected: bool) -> bool {
+    let tw = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font(F_SMALL), INK)
+        .size()
+        .x;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw + 26.0, 28.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let p = ui.painter();
+    let fill = if selected {
+        CYAN
+    } else if resp.hovered() {
+        Color32::from_rgb(0xe8, 0xf6, 0xfd)
+    } else {
+        CHIP_BG
+    };
+    p.rect(
+        rect,
+        egui::CornerRadius::same(14),
+        fill,
+        Stroke::new(1.0, if selected { alpha(ICON_BLUE, 0.5) } else { LINE_SOFT }),
+        StrokeKind::Inside,
+    );
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        font(F_SMALL),
+        if selected { NAVY } else { MUTED },
+    );
+    resp.clicked()
+}
+
+/// 分段控件（排序/视图等 2–4 项互斥）。返回是否改变。
+pub fn segmented(ui: &mut Ui, labels: &[&str], current: &mut usize, total_w: f32) -> bool {
+    let h = 30.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
+    let p = ui.painter();
+    p.rect(
+        rect,
+        egui::CornerRadius::same(15),
+        CHIP_BG,
+        Stroke::new(1.0, LINE_SOFT),
+        StrokeKind::Inside,
+    );
+    let seg_w = rect.width() / labels.len().max(1) as f32;
+    let mut changed = false;
+    for (i, label) in labels.iter().enumerate() {
+        let seg = Rect::from_min_size(
+            Pos2::new(rect.left() + seg_w * i as f32, rect.top()),
+            Vec2::new(seg_w, rect.height()),
+        );
+        let resp = ui
+            .interact(seg, Id::new(("ba_seg", ui.id(), i)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if *current == i {
+            p.rect(
+                seg.shrink(2.0),
+                egui::CornerRadius::same(13),
+                CYAN,
+                Stroke::NONE,
+                StrokeKind::Inside,
+            );
+        }
+        p.text(
+            seg.center(),
+            Align2::CENTER_CENTER,
+            label,
+            font(F_SMALL),
+            if *current == i { NAVY } else { MUTED },
+        );
+        if resp.clicked() && *current != i {
+            *current = i;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// 小统计块（数值 + 说明），用于入口卡的摘要行。
+pub fn stat(ui: &mut Ui, label: &str, value: &str) {
+    ui.vertical(|ui| {
+        galley(ui, value, 15.0, NAVY, true, 200.0);
+        galley(ui, label, F_CAPTION, MUTED_SOFT, false, 200.0);
+    });
+}
+
+/// 运行中的脉冲点（呼吸圆点）。
+pub fn pulse_dot(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+    let t = if reduce_motion() {
+        0.5
+    } else {
+        let time = ui.input(|i| i.time);
+        (time * std::f64::consts::TAU / 1.6).sin() as f32 * 0.5 + 0.5
+    };
+    let c = rect.center();
+    ui.painter()
+        .circle_filled(c, 5.0, alpha(color, 0.22 + 0.18 * t));
+    ui.painter().circle_filled(c, 3.0, color);
+    if !reduce_motion() {
+        ui.ctx().request_repaint();
+    }
 }
 
 // ---------------------------------------------------------------- 底部导航图标

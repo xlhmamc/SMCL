@@ -451,15 +451,16 @@ pub fn motif_quartet(painter: &Painter, rect: Rect) {
     for i in 0..4 {
         let p = Pos2::new(x + i as f32 * step, y);
         match i {
-            0 => fill_shape(
-                painter,
-                vec![
-                    Pos2::new(p.x, p.y - s),
-                    Pos2::new(p.x + s, p.y + s * 0.8),
-                    Pos2::new(p.x - s, p.y + s * 0.8),
-                ],
-                Color32::TRANSPARENT,
-            ),
+            0 => {
+                painter.add(Shape::closed_line(
+                    vec![
+                        Pos2::new(p.x, p.y - s),
+                        Pos2::new(p.x + s, p.y + s * 0.8),
+                        Pos2::new(p.x - s, p.y + s * 0.8),
+                    ],
+                    Stroke::new(1.3, c),
+                ));
+            }
             1 => {
                 painter.line_segment(
                     [Pos2::new(p.x - s, p.y - s), Pos2::new(p.x + s, p.y + s)],

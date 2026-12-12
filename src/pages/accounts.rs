@@ -1,6 +1,6 @@
 //! 账户页：离线账户管理 + 外置（LittleSkin）登录入口。正版 Microsoft 登录暂未接入。
 
-use eframe::egui::{Align, Color32, Layout, ScrollArea, Ui};
+use eframe::egui::{self, Align, Color32, Layout, ScrollArea, Sense, Ui, Vec2};
 
 use crate::app::{App, ConfirmAction, Dialog, Event, LoginForm};
 use crate::services::config::{self, AccountModel};
@@ -66,7 +66,41 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
 
         let accounts = app.cfg.accounts.clone();
         if accounts.is_empty() {
-            widgets::note(ui, "还没有账户。点击「+ 离线账户」即可用任意名称启动游戏。");
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                ui.add_space(18.0);
+                let (tile, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
+                ui.painter().rect(
+                    tile,
+                    egui::CornerRadius::same(14),
+                    Color32::from_rgb(0xea, 0xf4, 0xff),
+                    egui::Stroke::new(1.0, LINE),
+                    egui::StrokeKind::Inside,
+                );
+                widgets::glyph(
+                    ui.painter(),
+                    tile.shrink(15.0),
+                    widgets::Icon::Plus,
+                    crate::theme::ICON_BLUE,
+                );
+                ui.add_space(14.0);
+                ui.vertical(|ui| {
+                    widgets::galley(ui, "还没有账户", F_HEAD, NAVY, true, 300.0);
+                    widgets::galley(
+                        ui,
+                        "离线账户用任意名称即可启动；LittleSkin 可提供外置皮肤与 Yggdrasil 认证。",
+                        F_SMALL,
+                        MUTED,
+                        false,
+                        520.0,
+                    );
+                });
+            });
+            ui.add_space(14.0);
+            widgets::note(
+                ui,
+                "离线 UUID 按 MD5(\"OfflinePlayer:\"+名称) 生成并强制 v3 位，与主流服务端离线验证一致。",
+            );
             return;
         }
 
@@ -85,7 +119,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                         .map(|(uuid, _)| uuid == &account.uuid)
                         .unwrap_or(false);
 
-                    let (resp, _) = widgets::list_row(ui, 64.0, selected, |ui| {
+                    let (resp, _) = widgets::list_row(ui, 68.0, selected, |ui| {
                         // 选中圆环
                         if widgets::radio(ui, selected, "", 34.0) && !selected {
                             app.cfg.selected_account_uuid = Some(account.uuid.clone());
@@ -114,6 +148,8 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                             return;
                         }
 
+                        widgets::avatar(ui, &account.username, 38.0);
+                        ui.add_space(10.0);
                         let offline = account.is_offline();
                         let badge_fill = if offline {
                             Color32::from_rgb(0xea, 0xf4, 0xff)
@@ -122,8 +158,11 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                         };
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                widgets::galley(ui, &account.username, F_BODY, NAVY, true, 260.0);
+                                widgets::galley(ui, &account.username, F_BODY, NAVY, true, 240.0);
                                 widgets::badge(ui, &account.account_type, badge_fill, INK);
+                                if selected {
+                                    widgets::badge(ui, "当前", CYAN, NAVY);
+                                }
                             });
                             widgets::galley(
                                 ui,

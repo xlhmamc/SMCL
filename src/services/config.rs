@@ -93,6 +93,11 @@ pub struct LauncherConfig {
     /// 新增：减少动态效果（背景呼吸、弹窗入场、按下缩放）
     #[serde(rename = "ReduceMotion")]
     pub reduce_motion: bool,
+    /// 新增：记住窗口尺寸
+    #[serde(rename = "WindowWidth")]
+    pub window_width: f32,
+    #[serde(rename = "WindowHeight")]
+    pub window_height: f32,
 }
 
 impl Default for LauncherConfig {
@@ -114,6 +119,8 @@ impl Default for LauncherConfig {
             auto_check_updates: true,
             hide_inherited_vanilla: true,
             reduce_motion: false,
+            window_width: 1180.0,
+            window_height: 780.0,
         }
     }
 }

@@ -54,6 +54,13 @@ pub const F_SMALL: f32 = 12.5;
 pub const F_CAPTION: f32 = 11.0;
 pub const F_MONO: f32 = 12.0;
 
+// ---------- 交互与层次 ----------
+pub const ROW_HOVER: Color32 = Color32::from_rgb(0xf6, 0xfb, 0xff);
+pub const ROW_SELECTED: Color32 = Color32::from_rgb(0xe8, 0xf7, 0xff);
+pub const SHADOW_SOFT: Color32 = Color32::from_rgb(0xe4, 0xec, 0xf2);
+pub const CHIP_BG: Color32 = Color32::from_rgb(0xf1, 0xf7, 0xfc);
+pub const OK_TEXT: Color32 = Color32::from_rgb(0x1f, 0x6f, 0x49);
+
 /// 全局「减少动态效果」开关（由 App 每帧同步）；控件据此跳过过渡动画。
 pub static REDUCE_MOTION: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -198,7 +205,8 @@ pub fn configure_style(ctx: &egui::Context) {
 
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
-    style.spacing.interact_size = Vec2::new(44.0, 32.0);
+    style.spacing.interact_size = Vec2::new(44.0, 34.0);
+    style.animation_time = 0.167;
     style.spacing.scroll.bar_width = 9.0;
     style.spacing.scroll.floating = false;
     style.spacing.scroll.foreground_color = false;

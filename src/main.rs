@@ -122,8 +122,12 @@ fn main() -> eframe::Result {
         }
     }
 
-    // 允许 SMCL_WINDOW_SIZE=960x640 覆盖初始尺寸（窄窗口验收用）
-    let mut size = [1180.0_f32, 780.0];
+    // 初始窗口尺寸：优先 config.json 记住的尺寸，其次环境变量（窄窗口验收用）
+    let cfg = services::config::load();
+    let mut size = [
+        cfg.window_width.clamp(940.0, 3840.0),
+        cfg.window_height.clamp(600.0, 2160.0),
+    ];
     if let Ok(spec) = std::env::var("SMCL_WINDOW_SIZE") {
         if let Some((w, h)) = spec.split_once('x') {
             if let (Ok(w), Ok(h)) = (w.trim().parse::<f32>(), h.trim().parse::<f32>()) {

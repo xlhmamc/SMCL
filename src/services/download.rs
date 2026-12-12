@@ -22,8 +22,37 @@ pub struct ManifestItem {
 }
 
 pub fn fetch_manifest(source: i32) -> Result<Vec<ManifestItem>, String> {
-    let url = http::manifest_url(source);
-    let v = http::get_json(url)?;
+    // 镜像偶发断连：先按配置源重试，再回退官方源
+    let primary = http::manifest_url(source);
+    let mut candidates = vec![primary];
+    if source != http::SOURCE_OFFICIAL {
+        candidates.push(http::manifest_url(http::SOURCE_OFFICIAL));
+    }
+    let mut last = String::from("未知错误");
+    let mut v = None;
+    for (attempt, url) in candidates.iter().enumerate() {
+        for retry in 0..2 {
+            match http::get_json(url) {
+                Ok(value) => {
+                    v = Some(value);
+                    break;
+                }
+                Err(e) => {
+                    last = format!("{url}: {e}");
+                    if retry == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                    }
+                }
+            }
+        }
+        if v.is_some() {
+            break;
+        }
+        if attempt == 0 {
+            (dl_log_fallback)("版本清单镜像不可用，回退官方源");
+        }
+    }
+    let v = v.ok_or(last)?;
     let mut out = Vec::new();
     if let Some(list) = v.get("versions").and_then(|x| x.as_array()) {
         for item in list {
@@ -197,6 +226,10 @@ fn fetch_one(source: i32, item: &DownloadItem) -> Result<bool, String> {
         }
     }
     Err(last)
+}
+
+fn dl_log_fallback(message: &str) {
+    crate::services::config::append_service_log("download.manifest", "WARN", message);
 }
 
 fn download_item_for(url: &str, path: PathBuf, sha1: &str) -> DownloadItem {
