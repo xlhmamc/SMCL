@@ -67,6 +67,11 @@ const RULES: &[Rule] = &[
         advice: "核心库或客户端 Jar 与官方校验值不一致。请在「游戏配置 → 实例维护」执行完整性检查与修复。",
     },
     Rule {
+        needles: &["zip end header not found", "zip exception", "invalid distance too far back"],
+        title: "jar 文件损坏",
+        advice: "登录器的客户端 Jar 或某个模组文件已损坏（下载中断/不完整）。请执行「完整性检查 → 修复缺失」，或在模组管理里重新下载出错的模组。",
+    },
+    Rule {
         needles: &["filealreadyexistsexception"],
         title: "目标文件已存在",
         advice: "某个模组试图创建已存在的文件。按报错路径删除该文件后重试。",

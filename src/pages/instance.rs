@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, Align, Color32, Layout, Rect, ScrollArea, Sense, Stroke, Ui, Vec2};
 
 use crate::app::{App, ConfirmAction, Dialog};
-use crate::services::{config, launch, mods, script, system, worlds};
+use crate::services::{launch, mods, script, system, worlds};
 use crate::theme::*;
 use crate::widgets::{self, Btn, BtnKind, Icon};
 
@@ -16,7 +16,13 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
         .unwrap_or_else(|| "未选择实例".to_owned());
 
     ui.horizontal(|ui| {
-        // 实例标识块：白底圆角 + 青色方块，与账户头像同一视觉家族
+        // 实例标识块：优先使用实例目录里的 icon.png
+        let icon_key = format!("inst:{instance}");
+        if app.texture(&icon_key).is_none() {
+            if let Some(bytes) = system::instance_icon(&app.cfg.game_dir(&instance)) {
+                app.ensure_icon(ui.ctx(), &icon_key, &bytes);
+            }
+        }
         let (tile, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
         ui.painter().rect(
             tile,
@@ -25,12 +31,24 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
             egui::Stroke::new(1.0, LINE),
             egui::StrokeKind::Inside,
         );
-        widgets::nav_icon(
-            ui.painter(),
-            tile.shrink(9.0),
-            widgets::NavIcon::Instance,
-            true,
-        );
+        match app.texture(&icon_key) {
+            Some(tex) => {
+                ui.painter().image(
+                    tex.id(),
+                    tile.shrink(2.0),
+                    Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            None => {
+                widgets::nav_icon(
+                    ui.painter(),
+                    tile.shrink(9.0),
+                    widgets::NavIcon::Instance,
+                    true,
+                );
+            }
+        }
         ui.add_space(10.0);
         ui.vertical(|ui| {
             widgets::galley(ui, &instance, 22.0, NAVY, true, 420.0);
@@ -65,16 +83,17 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
     ui.add_space(10.0);
 
     let mut tab = app.inst.tab;
-    if widgets::tabs(ui, &["游戏配置", "模组管理", "存档", "诊断"], &mut tab, 104.0) {
+    if widgets::tabs(ui, &["游戏配置", "模组管理", "资源包", "存档", "诊断"], &mut tab, 98.0) {
         app.inst.tab = tab;
         match tab {
             1 => app.refresh_mods(),
-            2 => {
+            2 => app.load_instance_resources(),
+            3 => {
                 if !app.inst.worlds_loaded {
                     app.load_worlds();
                 }
             }
-            3 => {
+            4 => {
                 if !app.inst.crash_checked {
                     app.analyze_crash();
                 }
@@ -87,7 +106,8 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
     match app.inst.tab {
         0 => game_config(app, ui),
         1 => mod_manager(app, ui),
-        2 => world_list(app, ui),
+        2 => resources_view(app, ui),
+        3 => world_list(app, ui),
         _ => crash_view(app, ui),
     }
 }
@@ -158,6 +178,55 @@ fn game_config(app: &mut App, ui: &mut Ui) {
                         app.inst.cfg.custom_mc_args = mc;
                         save_instance(app);
                     }
+
+                    ui.add_space(8.0);
+                    widgets::galley(ui, "JVM 参数预设", F_CAPTION, MUTED_SOFT, false, f32::INFINITY);
+                    let presets = ["g1", "zgc", "vanilla", "custom"];
+                    let labels = ["G1GC 推荐", "ZGC 低停顿", "仅默认", "自定义"];
+                    let mut current = presets
+                        .iter()
+                        .position(|p| *p == app.inst.cfg.jvm_preset)
+                        .unwrap_or(0);
+                    if widgets::segmented(ui, "jvm_preset", &labels, &mut current, 392.0) {
+                        app.inst.cfg.jvm_preset = presets[current].to_owned();
+                        save_instance(app);
+                    }
+                    widgets::hint_wrapped(
+                        ui,
+                        match presets[current] {
+                            "g1" => "G1GC：G1 堆分区 + 20% 预留，适合大多数整合包（推荐）。",
+                            "zgc" => "ZGC：低停顿垃圾回收，适合大内存与高刷环境（需要 Java 15+）。",
+                            "vanilla" => "仅默认：除 -Xmx 外不追加任何 GC 参数。",
+                            _ => "自定义：只在下方「JVM 附加参数」里填写的内容会生效。",
+                        },
+                    );
+
+                    ui.add_space(8.0);
+                    widgets::galley(ui, "游戏窗口", F_CAPTION, MUTED_SOFT, false, f32::INFINITY);
+                    ui.horizontal(|ui| {
+                        let mut w_str = app.inst.cfg.window_width.to_string();
+                        let mut h_str = app.inst.cfg.window_height.to_string();
+                        let mut fs = app.inst.cfg.fullscreen;
+                        let r1 = widgets::field_sized(ui, "宽", &mut w_str, "854", 120.0);
+                        let r2 = widgets::field_sized(ui, "高", &mut h_str, "480", 120.0);
+                        if r1.changed() {
+                            if let Ok(v) = w_str.trim().parse::<i32>() {
+                                app.inst.cfg.window_width = v.clamp(0, 7680);
+                                save_instance(app);
+                            }
+                        }
+                        if r2.changed() {
+                            if let Ok(v) = h_str.trim().parse::<i32>() {
+                                app.inst.cfg.window_height = v.clamp(0, 4320);
+                                save_instance(app);
+                            }
+                        }
+                        if widgets::checkbox(ui, &mut fs, "全屏启动") {
+                            app.inst.cfg.fullscreen = fs;
+                            save_instance(app);
+                        }
+                    });
+                    widgets::hint_wrapped(ui, "宽高留 0 表示沿用游戏内视频设置；全屏时忽略宽高。");
                 });
             });
             ui.add_space(10.0);
@@ -319,6 +388,63 @@ fn maintenance(app: &mut App, ui: &mut Ui) {
             ui,
             "核对客户端 Jar、依赖库、资源索引与资源对象（只读本地，不联网）；缺失项可一键补齐。启动脚本会用当前参数生成 .sh / .bat。",
         );
+
+        ui.add_space(8.0);
+        // 第二行：整合包与实例操作
+        ui.horizontal(|ui| {
+            if widgets::button(
+                ui,
+                Btn::new("导入整合包", BtnKind::Secondary)
+                    .h(32.0)
+                    .small()
+                    .icon(Icon::Plus),
+            ) {
+                app.dialog = Dialog::ImportPack {
+                    dir: crate::services::config::base_dir()
+                        .join("modpacks")
+                        .display()
+                        .to_string(),
+                    path: String::new(),
+                    error: String::new(),
+                    busy: false,
+                };
+            }
+            if widgets::button(
+                ui,
+                Btn::new("导出整合包", BtnKind::Secondary)
+                    .h(32.0)
+                    .small()
+                    .icon(Icon::Download),
+            ) {
+                app.export_modpack();
+            }
+            if widgets::button(ui, Btn::new("复制实例", BtnKind::Secondary).h(32.0).small()) {
+                app.duplicate_instance(app.inst.name.clone());
+            }
+            if widgets::button(ui, Btn::new("删除实例", BtnKind::White).h(32.0).small()) {
+                let name = app.inst.name.clone();
+                app.confirm_action = Some(ConfirmAction::DeleteInstance(name.clone()));
+                app.dialog = Dialog::Confirm {
+                    title: "删除实例".to_owned(),
+                    text: format!(
+                        "确定删除实例「{name}」吗？存档、模组与配置会一起删除，且不可恢复（可先备份存档或导出整合包）。"
+                    ),
+                    action: ConfirmAction::DeleteInstance(name),
+                };
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !app.docker.status.is_empty() && app.busy {
+                    widgets::galley(
+                        ui,
+                        &app.docker.status,
+                        F_CAPTION,
+                        MUTED,
+                        false,
+                        ui.available_width() - 10.0,
+                    );
+                }
+            });
+        });
 
         if app.inst.integrity_busy {
             ui.add_space(8.0);
@@ -689,6 +815,118 @@ fn humans(size: u64) -> String {
     } else {
         format!("{size} B")
     }
+}
+
+// ---------------------------------------------------------------- 资源包 / 光影
+
+fn resources_view(app: &mut App, ui: &mut Ui) {
+    let game_dir = app.cfg.game_dir(&app.inst.name);
+    ScrollArea::vertical()
+        .id_salt("inst_resources")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            resource_section(
+                app,
+                ui,
+                "资源包",
+                "resourcepacks",
+                true,
+            );
+            ui.add_space(10.0);
+            resource_section(app, ui, "光影包", "shaderpacks", false);
+            let _ = game_dir;
+        });
+}
+
+fn resource_section(app: &mut App, ui: &mut Ui, title: &str, folder: &str, is_pack: bool) {
+    let dir = app.cfg.game_dir(&app.inst.name).join(folder);
+    let entries = if is_pack {
+        app.inst.resourcepacks.clone()
+    } else {
+        app.inst.shaderpacks.clone()
+    };
+    widgets::panel(ui, |ui| {
+        widgets::panel_header(ui, &format!("{title}（{}）", entries.len()), |ui| {
+            if widgets::button(ui, Btn::new("打开目录", BtnKind::Secondary).h(32.0).small()) {
+                system::open_path(&dir);
+            }
+            if widgets::icon_button(ui, Icon::Refresh, BtnKind::Ghost, 32.0) {
+                app.load_instance_resources();
+            }
+        });
+        ui.add_space(4.0);
+        if entries.is_empty() {
+            widgets::note(
+                ui,
+                &format!("{folder}/ 目录为空。可在「下载 → 模组」页把类型切到{}后安装。",
+                    if is_pack { "资源包" } else { "光影" }),
+            );
+            return;
+        }
+        ScrollArea::vertical()
+            .id_salt(if is_pack { "rp_list" } else { "sh_list" })
+            .max_height(300.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for entry in entries {
+                    let row_w = ui.available_width();
+                    let name_w = (row_w - 250.0).max(160.0);
+                    let (_, _) = widgets::list_row(ui, 52.0, entry.enabled, |ui| {
+                        widgets::block(ui, name_w, 34.0, |ui| {
+                            widgets::galley(
+                                ui,
+                                &entry.file_name,
+                                F_SMALL + 0.5,
+                                if entry.enabled { INK } else { MUTED_SOFT },
+                                true,
+                                name_w,
+                            );
+                            widgets::galley(
+                                ui,
+                                &format!(
+                                    "{}　·　{}",
+                                    if entry.enabled { "已启用" } else { "已禁用" },
+                                    humans(entry.size)
+                                ),
+                                F_CAPTION,
+                                MUTED_SOFT,
+                                false,
+                                name_w,
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::button(ui, Btn::new("删除", BtnKind::White).h(30.0).small()) {
+                                app.confirm_action = Some(ConfirmAction::DeleteMod(entry.path.clone()));
+                                app.dialog = Dialog::Confirm {
+                                    title: format!("删除{title}"),
+                                    text: format!("确定删除 {} 吗？", entry.file_name),
+                                    action: ConfirmAction::DeleteMod(entry.path.clone()),
+                                };
+                            }
+                            let mut on = entry.enabled;
+                            if widgets::switch(ui, &mut on) {
+                                match mods::toggle(&entry.path, on) {
+                                    Ok(_) => {
+                                        app.load_instance_resources();
+                                    }
+                                    Err(e) => {
+                                        app.inst.status = e;
+                                        app.inst.status_error = true;
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        widgets::hint_wrapped(
+            ui,
+            "启用/禁用通过重命名 `.disabled` 实现；游戏内「选项 → 资源包」里仍可调整顺序与最终启用状态。",
+        );
+    });
 }
 
 // ---------------------------------------------------------------- 存档

@@ -299,6 +299,38 @@ pub fn check(minecraft_root: &Path, instance: &str, source: i32) -> CheckReport 
         }
     }
 
+    // 模组/资源包 zip 结构校验：损坏的 jar 会让加载器直接崩溃
+    let game_dir = minecraft_root.join("versions").join(instance);
+    let mut mod_dirs = vec![game_dir.join("mods")];
+    if !minecraft_root.join("mods").to_string_lossy().is_empty() {
+        mod_dirs.push(minecraft_root.join("mods"));
+    }
+    let mut checked_jars = 0usize;
+    for dir in &mod_dirs {
+        let entries = crate::services::mods::list_resources(dir, &[".jar"]);
+        for entry in entries {
+            if !entry.enabled {
+                continue;
+            }
+            checked_jars += 1;
+            let ok = std::fs::File::open(&entry.path)
+                .ok()
+                .and_then(|f| zip::ZipArchive::new(f).ok())
+                .is_some();
+            if !ok {
+                report.notes.push(format!(
+                    "模组文件损坏：{}（无法作为 zip 读取，请删除或重新下载）",
+                    entry.file_name
+                ));
+            }
+        }
+    }
+    if checked_jars > 0 {
+        report
+            .notes
+            .push(format!("已校验 {checked_jars} 个模组 jar 的压缩结构"));
+    }
+
     // natives 目录：缺失时提示（启动会自动重建）
     let natives_dir = minecraft_root
         .join("versions")

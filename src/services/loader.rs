@@ -135,12 +135,37 @@ fn require_launcher_profiles(minecraft_root: &Path, log: &LogFn) {
     }
 }
 
+/// 加载器安装器类型。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InstallerFlavor {
+    Forge,
+    NeoForge,
+}
+
 fn installer_candidates(
+    flavor: InstallerFlavor,
     mc_version: &str,
     forge_version: &str,
     build: Option<i64>,
     source: i32,
 ) -> Vec<(&'static str, String)> {
+    if flavor == InstallerFlavor::NeoForge {
+        let official = format!(
+            "https://maven.neoforged.net/releases/net/neoforged/neoforge/{forge_version}/neoforge-{forge_version}-installer.jar"
+        );
+        let mirror = format!(
+            "https://bmclapi2.bangbang93.com/neoforge/version/{forge_version}/installer"
+        );
+        let mut out = Vec::new();
+        if source == http::SOURCE_BMCLAPI {
+            out.push(("bmclapi", mirror));
+            out.push(("official", official));
+        } else {
+            out.push(("official", official));
+            out.push(("bmclapi", mirror));
+        }
+        return out;
+    }
     let official = format!(
         "https://maven.minecraftforge.net/net/minecraftforge/forge/{mc_version}-{forge_version}/forge-{mc_version}-{forge_version}-installer.jar"
     );
@@ -161,6 +186,7 @@ fn installer_candidates(
 }
 
 fn download_installer(
+    flavor: InstallerFlavor,
     mc_version: &str,
     forge_version: &str,
     build: Option<i64>,
@@ -168,7 +194,7 @@ fn download_installer(
     dest: &Path,
     log: &LogFn,
 ) -> Result<(), String> {
-    let candidates = installer_candidates(mc_version, forge_version, build, source);
+    let candidates = installer_candidates(flavor, mc_version, forge_version, build, source);
     let mut last_err = String::from("未知错误");
     for (name, url) in &candidates {
         log(&format!("尝试安装器下载源 {name}: {url}"), LogLevel::Info);
@@ -357,6 +383,55 @@ pub fn install_forge(
     custom_name: Option<&str>,
     dl: &Downloader,
 ) -> Result<ForgeInstallResult, String> {
+    install_loader(
+        InstallerFlavor::Forge,
+        minecraft_root,
+        mc_version,
+        forge_version,
+        build,
+        source,
+        java,
+        custom_name,
+        dl,
+    )
+}
+
+/// NeoForge 安装（与 Forge 共用安装器流程，只换下载源与默认目录名）。
+#[allow(clippy::too_many_arguments)]
+pub fn install_neoforge(
+    minecraft_root: &Path,
+    mc_version: &str,
+    forge_version: &str,
+    source: i32,
+    java: &str,
+    custom_name: Option<&str>,
+    dl: &Downloader,
+) -> Result<ForgeInstallResult, String> {
+    install_loader(
+        InstallerFlavor::NeoForge,
+        minecraft_root,
+        mc_version,
+        forge_version,
+        None,
+        source,
+        java,
+        custom_name,
+        dl,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_loader(
+    flavor: InstallerFlavor,
+    minecraft_root: &Path,
+    mc_version: &str,
+    forge_version: &str,
+    build: Option<i64>,
+    source: i32,
+    java: &str,
+    custom_name: Option<&str>,
+    dl: &Downloader,
+) -> Result<ForgeInstallResult, String> {
     let log = dl.log.clone();
     let versions_root = minecraft_root.join("versions");
     std::fs::create_dir_all(&versions_root).map_err(|e| format!("创建 versions 失败: {e}"))?;
@@ -375,6 +450,7 @@ pub fn install_forge(
     let result = (|| -> Result<ForgeInstallResult, String> {
         (dl.progress)(0, 1, "正在下载 Forge 安装器...");
         download_installer(
+            flavor,
             mc_version,
             forge_version,
             build,
@@ -384,9 +460,11 @@ pub fn install_forge(
         )?;
 
         let predicted = predict_version(&installer, &log);
-        let default_name = predicted
-            .clone()
-            .unwrap_or_else(|| format!("{mc_version}-forge-{forge_version}"));
+        let fallback_name = match flavor {
+            InstallerFlavor::Forge => format!("{mc_version}-forge-{forge_version}"),
+            InstallerFlavor::NeoForge => format!("neoforge-{forge_version}"),
+        };
+        let default_name = predicted.clone().unwrap_or(fallback_name);
         let has_custom = custom_name.map(|s| !s.trim().is_empty()).unwrap_or(false);
 
         let mut final_name = default_name.clone();
@@ -427,7 +505,9 @@ pub fn install_forge(
             let after = system::list_version_dirs(&versions_root);
             after
                 .into_iter()
-                .find(|n| !before.contains(n) && is_forge_version(&versions_root, n, mc_version))
+                .find(|n| {
+                !before.contains(n) && is_loader_version(&versions_root, n, mc_version, flavor)
+            })
         })
         .ok_or_else(|| {
             "Forge 安装结束，但未在 versions 目录找到新生成的版本，请刷新版本列表".to_owned()
@@ -458,7 +538,12 @@ pub fn install_forge(
     result
 }
 
-fn is_forge_version(versions_root: &Path, name: &str, mc_version: &str) -> bool {
+fn is_loader_version(
+    versions_root: &Path,
+    name: &str,
+    mc_version: &str,
+    flavor: InstallerFlavor,
+) -> bool {
     let json = versions_root.join(name).join(format!("{name}.json"));
     let Ok(text) = std::fs::read_to_string(&json) else {
         return false;
@@ -471,9 +556,15 @@ fn is_forge_version(versions_root: &Path, name: &str, mc_version: &str) -> bool 
             return false;
         }
     }
-    name.to_lowercase().contains("forge")
-        || v.get("mainClass")
-            .and_then(|m| m.as_str())
-            .map(|m| m.contains("cpw.mods") || m.contains("bootstraplauncher"))
-            .unwrap_or(false)
+    let lower = name.to_lowercase();
+    match flavor {
+        InstallerFlavor::Forge => {
+            (lower.contains("forge") && !lower.contains("neoforge"))
+                || v.get("mainClass")
+                    .and_then(|m| m.as_str())
+                    .map(|m| m.contains("cpw.mods") || m.contains("bootstraplauncher"))
+                    .unwrap_or(false)
+        }
+        InstallerFlavor::NeoForge => lower.contains("neoforge"),
+    }
 }

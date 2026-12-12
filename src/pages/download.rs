@@ -10,7 +10,7 @@ use crate::services::config::LauncherConfig;
 use crate::services::download::{self, Downloader};
 use crate::services::{loader, modrinth, mods, system};
 use crate::theme::*;
-use crate::widgets::{self, Btn, BtnKind};
+use crate::widgets::{self, Btn, BtnKind, Icon};
 
 pub fn ui(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
@@ -622,7 +622,7 @@ fn mod_browser(app: &mut App, ui: &mut Ui) {
         }
         ui.add_space(6.0);
         let mut kind = app.browser.kind;
-        if widgets::segmented(ui, "mod_kind", &["模组", "资源包", "光影"], &mut kind, 252.0) {
+        if widgets::segmented(ui, "mod_kind", &["模组", "资源包", "光影", "整合包"], &mut kind, 338.0) {
             app.browser.kind = kind;
             app.browser.hits.clear();
             search_mods_page(app, 1);
@@ -815,6 +815,7 @@ fn search_mods_page(app: &mut App, page: i32) {
     let project_type = match app.browser.kind {
         1 => "resourcepack",
         2 => "shader",
+        3 => "modpack",
         _ => "mod",
     };
     if loader == "vanilla" && project_type == "mod" {
@@ -907,14 +908,16 @@ pub fn install_selected_mod(app: &mut App) {
         return;
     };
     let loader = loader_of(&instance);
-    // 目标目录随资源类型变化：模组 / 资源包 / 光影
-    let (mods_dir, is_mod) = match app.browser.kind {
+    let kind = app.browser.kind;
+    // 目标目录随资源类型变化：模组 / 资源包 / 光影 / 整合包
+    let (mods_dir, is_mod) = match kind {
         1 => (app.cfg.game_dir(&instance).join("resourcepacks"), false),
         2 => (app.cfg.game_dir(&instance).join("shaderpacks"), false),
         _ => (app.cfg.mods_dir(&instance), true),
     };
     let cfg: LauncherConfig = app.cfg.clone();
     let tx = app.tx.clone();
+    let tx2 = tx.clone();
     app.busy = true;
 
     let progress: download::ProgressFn = {
@@ -945,6 +948,56 @@ pub fn install_selected_mod(app: &mut App) {
             log,
         );
         let result = (|| -> Result<String, String> {
+            if kind == 3 {
+                // 整合包：先下载 .mrpack，再交给导入流程
+                (dl.progress)(0, 1, &format!("下载整合包 {}", version.file_name));
+                let data = crate::services::mods::download_version_file(&version)?;
+                let dir = crate::services::config::base_dir().join("modpacks");
+                std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
+                let path = dir.join(&version.file_name);
+                std::fs::write(&path, &data).map_err(|e| format!("写入整合包失败: {e}"))?;
+                let cfg = crate::services::config::load();
+                let root = std::path::PathBuf::from(&cfg.minecraft_root);
+                let java = cfg
+                    .selected_java_path
+                    .clone()
+                    .unwrap_or_else(|| "java".to_owned());
+                let log2: crate::services::download::LogFn = {
+                    let tx = tx2.clone();
+                    Arc::new(move |message: &str, level| {
+                        crate::app::emit(
+                            &tx,
+                            Event::Log(crate::services::log::LogLine::new(
+                                message.to_owned(),
+                                "@.launcher.modpack",
+                                level,
+                                false,
+                            )),
+                        );
+                    })
+                };
+                let progress2: crate::services::download::ProgressFn = {
+                    let tx = tx2.clone();
+                    Arc::new(move |done, total, text: &str| {
+                        crate::app::emit(&tx, Event::Progress(done, total, text.to_owned()));
+                    })
+                };
+                let outcome = crate::services::modpack::import(
+                    &path,
+                    &root,
+                    cfg.download_source_index,
+                    cfg.threads(),
+                    Arc::new(AtomicBool::new(false)),
+                    &java,
+                    None,
+                    progress2,
+                    log2,
+                )?;
+                return Ok(format!(
+                    "整合包已导入：{}（{} 个文件）",
+                    outcome.instance, outcome.files
+                ));
+            }
             let _ = std::fs::create_dir_all(&mods_dir);
             if !is_mod {
                 // 资源包 / 光影：单文件直接落盘，不解析依赖
@@ -982,6 +1035,80 @@ pub fn install_selected_mod(app: &mut App) {
 // ---------------------------------------------------------------- Java
 
 fn java_tab(app: &mut App, ui: &mut Ui) {
+    // 在线获取 Java 运行时
+    widgets::panel(ui, |ui| {
+        widgets::panel_header(ui, "获取 Java 运行时", |ui| {
+            widgets::badge(ui, "Adoptium Temurin", CHIP_BG, MUTED);
+        });
+        ui.add_space(4.0);
+        widgets::hint_wrapped(
+            ui,
+            "按游戏版本选择主版本下载官方 Temurin JDK，安装到启动器目录的 runtime/ 并自动设为当前 Java。",
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let labels = ["Java 8", "Java 17", "Java 21", "Java 25"];
+            let mut idx = app.java_dl_feature.min(3);
+            if widgets::segmented(ui, "java_feature", &labels, &mut idx, 360.0) {
+                app.java_dl_feature = idx;
+            }
+            ui.add_space(8.0);
+            let base = app
+                .selected_version
+                .as_ref()
+                .and_then(|v| system::base_version_of(&app.cfg.minecraft_root, v))
+                .unwrap_or_else(|| "1.20.1".to_owned());
+            let rec = crate::services::java_dl::recommended_feature(&base);
+            widgets::galley(
+                ui,
+                &format!("当前实例推荐 Java {rec}"),
+                F_CAPTION,
+                MUTED_SOFT,
+                false,
+                f32::INFINITY,
+            );
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if widgets::button(
+                ui,
+                Btn::new(
+                    if app.java_dl_busy {
+                        "下载中..."
+                    } else {
+                        "下载并安装"
+                    },
+                    BtnKind::Primary,
+                )
+                .h(38.0)
+                .w(150.0)
+                .icon(Icon::Download)
+                .enabled(!app.java_dl_busy),
+            ) {
+                let feature = [8, 17, 21, 25][app.java_dl_feature.min(3)];
+                app.install_java(feature);
+            }
+            if widgets::button(ui, Btn::new("打开 runtime 目录", BtnKind::Secondary).h(38.0)) {
+                system::open_path(&crate::services::config::base_dir().join("runtime"));
+            }
+            if !app.java_dl_status.is_empty() {
+                widgets::galley(
+                    ui,
+                    &app.java_dl_status,
+                    F_CAPTION,
+                    if app.java_dl_busy { MUTED } else { OK_TEXT },
+                    false,
+                    ui.available_width() - 20.0,
+                );
+            }
+        });
+        if app.java_dl_busy {
+            ui.add_space(6.0);
+            widgets::progress_labelled(ui, app.docker.progress, "正在下载 Java 运行时...");
+        }
+    });
+    ui.add_space(10.0);
+
     widgets::panel(ui, |ui| {
         ui.horizontal(|ui| {
             widgets::galley(ui, "本地 Java 运行时", F_HEAD, NAVY, true, f32::INFINITY);

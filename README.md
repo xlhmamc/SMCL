@@ -31,6 +31,14 @@
 | --- | --- |
 | ![存档](docs/screenshots/worlds.png) | ![诊断](docs/screenshots/diagnose.png) |
 
+| Java 运行时下载 | 整合包导入 |
+| --- | --- |
+| ![Java](docs/screenshots/java.png) | ![整合包](docs/screenshots/modpack.png) |
+
+| 资源包管理 | 实例维护 / 整合包操作 |
+| --- | --- |
+| ![资源包](docs/screenshots/resources.png) | ![维护](docs/screenshots/instance-mods.png) |
+
 | 运行中（游戏已进入主菜单） | 外置登录弹窗 |
 | --- | --- |
 | ![运行中](docs/screenshots/running.png) | ![登录](docs/screenshots/login.png) |
@@ -108,6 +116,15 @@ cargo build --release
 | **崩溃诊断** | ✅ | 读取最新 crash-report / latest.log，按 13 类特征给出中文建议与证据行 |
 | **导出启动脚本** | ✅ | 用当前参数生成 `.sh`（755）或 `.bat`，便于脚本化启动 |
 | **资源包 / 光影下载** | ✅ | Modrinth 按 project_type 检索并直接安装到 resourcepacks / shaderpacks |
+| **整合包（.mrpack）** | ✅ | 导入：自动装基础版本 + 加载器 → 下载清单文件 → 展开 overrides；导出：Modrinth 可识别的 jar 作为远程引用，其余写入 overrides |
+| **Java 运行时下载** | ✅ | Adoptium Temurin：按版本/系统/架构查询 → 下载（SHA256 校验）→ 解压到 runtime/ → 自动设为当前 Java |
+| **资源包 / 光影管理** | ✅ | 实例页「资源包」页签：启用/禁用（`.disabled`）、删除、打开目录 |
+| **实例删除 / 复制** | ✅ | 复制含存档与模组（跳过日志/natives/备份）；删除前二次确认 |
+| **实例图标** | ✅ | 自动读取实例目录的 `icon.png`，显示在实例页标题与列表 |
+| **JVM 预设 / 窗口参数** | ✅ | G1GC / ZGC / 仅默认 / 自定义；宽、高、全屏直接写进启动参数 |
+| **下载源测速** | ✅ | 三源并行拉取清单比较耗时，可一键切换最快源 |
+| **崩溃后自动诊断** | ✅ | 异常退出码自动触发诊断并提示 |
+| **NeoForge 安装** | ✅（代码就绪） | 复用 Forge 安装器流程，安装器取自 maven.neoforged.net，失败可回退 BMCLAPI |
 | 材质包 / Java 页签 | ✅（只读） | 列出实例 resourcepacks 与本地 Java，不做在线下载 |
 
 ---
@@ -176,8 +193,19 @@ cargo build --release
 | 导出启动脚本 | `services/script.rs`：把 `launch::build` 的结果写成带引号转义的脚本，Unix 附可执行位。 |
 | 资源包 / 光影 | Modrinth 搜索按 `project_type:mod|resourcepack|shader` 过滤；安装目录随类型切换，资源包/光影跳过依赖解析。 |
 
-未纳入：Microsoft 正版登录、整合包（.mrpack/MultiMC/CurseForge）导入导出、Java 运行时自动下载、
-Terracotta 联机、`servers.dat` 服务器管理、启动器自更新。它们要么需要额外服务端/签名证书，要么与本期「保持体积与依赖精简」目标冲突。
+本轮继续对标 HMCL 补齐：
+
+| 功能 | 实现要点 |
+| --- | --- |
+| 整合包导入 | `services/modpack.rs`：解析 `modrinth.index.json`，按 `dependencies` 判定原版/Fabric/Forge/NeoForge；基础版本缺失时先安装；逐个文件校验 SHA1；`overrides/` 先写、`client-overrides/` 覆盖；实例名冲突自动加序号，路径穿越条目直接跳过。 |
+| 整合包导出 | 遍历实例目录（排除 saves/logs/backups/natives/版本文件），对每个 jar 做 SHA1 → Modrinth `version_files` 命中则写成远程引用（含 sha1/sha512/下载地址/大小），未命中的与配置、资源包一起写入 `overrides/`。 |
+| Java 下载 | `services/java_dl.rs`：Adoptium v3 assets API → 按 OS/架构取 jdk → 下载并做 SHA256 → tar.gz（`tar` crate）或 zip 解压并去掉顶层目录 → 定位 `bin/java`。macOS 兼容 `Contents/Home/bin/java`。 |
+| 资源管理 | `mods::list_resources` 统一处理任意扩展名的启用/禁用；资源包/光影页签复用同一行样式与确认弹窗。 |
+| 实例复制/删除 | 复制时递归拷贝并跳过日志、natives、备份，JSON `id` 同步改写；删除为整目录删除，确认弹窗明确提示存档会一起删除。 |
+| 损坏文件预检 | 启动前检查客户端 Jar 与所有启用模组的 zip 结构，损坏时在控制台给出文件名与修复入口；诊断规则新增「jar 文件损坏」。 |
+
+仍未纳入：Microsoft 正版登录（需要自建 Azure 客户端 ID）、WebDAV/云同步、Terracotta 联机、
+`servers.dat` 可视化编辑、启动器自更新、CurseForge/MultiMC 格式整合包（仅 Modrinth `.mrpack`）。
 
 ### 背景与动效
 
@@ -245,6 +273,10 @@ SMCL_WINDOW_SIZE=960x640            # 覆盖初始窗口尺寸（窄窗口验收
 - 崩溃诊断：自造崩溃报告命中「内存不足」与「模组依赖缺失或冲突」两条规则并附带证据行；
 - 导出启动脚本：生成 755 的 `.sh`，内容为带引号的 `cd` + `exec java …` 完整命令；
 - 资源包：Modrinth 资源包检索 → 安装 → 落在 `resourcepacks/FreshAnimations_v1.11.2_26.1+.zip`；
+- Java 运行时：Adoptium 下载 JDK 8 并解压到 `runtime/temurin-8-linux-x64/bin/java`，实际运行输出
+  `openjdk version "1.8.0_514"`；下载源测速得出「Mojang 官方 1072 ms / BMCLAPI 1574 ms / MCBBS 失败」并可一键切换；
+- 整合包：导入 `Fabulously Optimized 5.2.8`（Minecraft 1.20.1 + Fabric 0.14.22，52 个文件）→
+  Fabric 安装 11 个依赖库 → 49 个模组 + 27 个覆盖文件落盘，实例目录 27 MB；
 - **真实启动进程**：release 版点击「启动」后，日志完整输出「构建参数 → 解压 6 个 native →
   classpath 30 条 → 游戏进程已启动 PID=…」，随后捕获游戏 stderr 并以红色显示，
   退出后记录「游戏进程已退出，退出代码: 1」，按钮状态自动回到「启动」。

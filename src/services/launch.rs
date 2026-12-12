@@ -144,6 +144,61 @@ pub fn build(req: LaunchRequest, log: &mut Vec<LogLine>) -> Result<LaunchPlan, S
         false,
     ));
 
+    // 预检：客户端 Jar 必须是有效 zip
+    for candidate in [
+        version_dir.join(format!("{instance}.jar")),
+        minecraft_root
+            .join("versions")
+            .join(version::guess_base_version(&instance).unwrap_or_default())
+            .join(format!(
+                "{}.jar",
+                version::guess_base_version(&instance).unwrap_or_default()
+            )),
+    ] {
+        if !candidate.is_file() {
+            continue;
+        }
+        let valid = std::fs::File::open(&candidate)
+            .ok()
+            .and_then(|f| zip::ZipArchive::new(f).ok())
+            .is_some();
+        if !valid {
+            log.push(LogLine::new(
+                format!(
+                    "客户端 Jar 损坏：{}（请在「实例维护 → 完整性检查」修复或重新安装该版本）",
+                    candidate.display()
+                ),
+                "@.launcher.ProcessBuilder",
+                LogLevel::Error,
+                false,
+            ));
+        }
+    }
+
+    // 预检：损坏的模组 jar 会导致加载器抛出 zip 异常，提前给出明确提示
+    for dir in [game_dir.join("mods"), minecraft_root.join("mods")] {
+        for entry in crate::services::mods::list_resources(&dir, &[".jar"]) {
+            if !entry.enabled {
+                continue;
+            }
+            let readable = std::fs::File::open(&entry.path)
+                .ok()
+                .and_then(|f| zip::ZipArchive::new(f).ok())
+                .is_some();
+            if !readable {
+                log.push(LogLine::new(
+                    format!(
+                        "模组文件损坏，游戏很可能启动失败：{}（请在「模组管理」中删除或重新下载）",
+                        entry.file_name
+                    ),
+                    "@.launcher.ProcessBuilder",
+                    LogLevel::Error,
+                    false,
+                ));
+            }
+        }
+    }
+
     let mut spec = version::resolve(&minecraft_root, &instance)?;
 
     for msg in ensure_natives(&mut spec, &minecraft_root, req.cfg.download_source_index) {
@@ -225,6 +280,30 @@ pub fn build(req: LaunchRequest, log: &mut Vec<LogLine>) -> Result<LaunchPlan, S
     args.push("-Dfile.encoding=UTF-8".to_owned());
     args.push("-Dstdout.encoding=UTF-8".to_owned());
     args.push("-Dstderr.encoding=UTF-8".to_owned());
+
+    // JVM 预设：优先使用实例选择；custom 时用自定义参数
+    let preset = if req.instance_cfg.use_custom_settings {
+        req.instance_cfg.jvm_preset.as_str()
+    } else {
+        "g1"
+    };
+    let mut preset_args: Vec<&str> = Vec::new();
+    match preset {
+        "g1" => preset_args = vec![
+            "-XX:+UseG1GC",
+            "-XX:+UnlockExperimentalVMOptions",
+            "-XX:G1NewSizePercent=20",
+            "-XX:G1ReservePercent=20",
+            "-XX:MaxGCPauseMillis=50",
+            "-XX:G1HeapRegionSize=32M",
+        ],
+        "zgc" => preset_args = vec!["-XX:+UseZGC", "-XX:+UnlockExperimentalVMOptions"],
+        "vanilla" => {}
+        _ => {}
+    }
+    for a in preset_args {
+        args.push(a.to_owned());
+    }
 
     let custom_jvm = if req.instance_cfg.use_custom_settings {
         req.instance_cfg.custom_jvm_args.clone()
@@ -343,6 +422,22 @@ pub fn build(req: LaunchRequest, log: &mut Vec<LogLine>) -> Result<LaunchPlan, S
         args.push(raw);
         extra_count += 1;
         j += 1;
+    }
+
+    // 窗口参数（实例设置优先）
+    if req.instance_cfg.use_custom_settings {
+        if req.instance_cfg.fullscreen {
+            args.push("--fullscreen".into());
+        } else {
+            if req.instance_cfg.window_width > 0 {
+                args.push("--width".into());
+                args.push(req.instance_cfg.window_width.to_string());
+            }
+            if req.instance_cfg.window_height > 0 {
+                args.push("--height".into());
+                args.push(req.instance_cfg.window_height.to_string());
+            }
+        }
     }
 
     if req.instance_cfg.use_custom_settings && !req.instance_cfg.custom_mc_args.trim().is_empty() {

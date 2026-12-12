@@ -294,6 +294,16 @@ pub struct InstanceConfig {
     pub custom_jvm_args: String,
     #[serde(rename = "CustomMcArgs")]
     pub custom_mc_args: String,
+    /// JVM 参数预设：custom / g1 / zgc / vanilla
+    #[serde(rename = "JvmPreset")]
+    pub jvm_preset: String,
+    /// 游戏窗口宽度（0 = 使用游戏内设置）
+    #[serde(rename = "WindowWidth")]
+    pub window_width: i32,
+    #[serde(rename = "WindowHeight")]
+    pub window_height: i32,
+    #[serde(rename = "Fullscreen")]
+    pub fullscreen: bool,
 }
 
 impl Default for InstanceConfig {
@@ -303,6 +313,10 @@ impl Default for InstanceConfig {
             custom_memory: 4096,
             custom_jvm_args: String::new(),
             custom_mc_args: String::new(),
+            jvm_preset: "g1".to_owned(),
+            window_width: 0,
+            window_height: 0,
+            fullscreen: false,
         }
     }
 }

@@ -15,6 +15,47 @@ fn main() -> eframe::Result {
     // rustls 需要显式安装加密后端（避免引入 aws-lc-rs）
     let _ = rustls::crypto::ring::default_provider().install_default();
 
+    // 诊断：`smcl --probe-java <feature>` 查询 Adoptium 构建信息
+    if std::env::args().nth(1).as_deref() == Some("--probe-java") {
+        let feature = std::env::args()
+            .nth(2)
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(21);
+        match services::java_dl::query_latest(feature) {
+            Ok(release) => println!(
+                "OK feature={} version={} file={} size={} url={}",
+                release.feature, release.version, release.file_name, release.size, release.url
+            ),
+            Err(e) => println!("ERR {e}"),
+        }
+        return Ok(());
+    }
+
+    // 诊断：`smcl --install-java <feature>` 实际下载并安装 Temurin
+    if std::env::args().nth(1).as_deref() == Some("--install-java") {
+        let feature = std::env::args()
+            .nth(2)
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(21);
+        let progress: services::java_dl::ProgressFn = std::sync::Arc::new(|done, total, text| {
+            println!("[{done}/{total}] {text}");
+        });
+        let log: services::java_dl::LogFn = std::sync::Arc::new(|message, _| println!("[log] {message}"));
+        match services::java_dl::query_latest(feature)
+            .and_then(|release| {
+                services::java_dl::install(
+                    &release,
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    progress,
+                    log,
+                )
+            }) {
+            Ok(exe) => println!("JAVA OK {}", exe.display()),
+            Err(e) => println!("JAVA ERR {e}"),
+        }
+        return Ok(());
+    }
+
     // 诊断：`smcl --probe-manifest [source]` 直接拉取版本清单
     if std::env::args().nth(1).as_deref() == Some("--probe-manifest") {
         let source = std::env::args()

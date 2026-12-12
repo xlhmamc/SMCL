@@ -11,7 +11,7 @@ use crate::app::{App, ConfirmAction, Dialog, LoginForm};
 use crate::pages::{accounts, download as download_page};
 use crate::services::{mods, system};
 use crate::theme::*;
-use crate::widgets::{self, Btn, BtnKind, ModalSpec};
+use crate::widgets::{self, Btn, BtnKind, ModalResult, ModalSpec};
 
 pub fn ui(app: &mut App, ctx: &egui::Context) {
     if app.mod_detail.is_some() {
@@ -30,6 +30,12 @@ pub fn ui(app: &mut App, ctx: &egui::Context) {
             text,
             action,
         } => confirm(app, ctx, title, text, action),
+        Dialog::ImportPack {
+            dir,
+            path,
+            error,
+            busy,
+        } => import_pack(app, ctx, dir, path, error, busy),
         Dialog::ModDetail => {}
     }
 }
@@ -111,7 +117,9 @@ fn folder(app: &mut App, ctx: &egui::Context, path: String) {
             }
         },
     );
-    let _ = result;
+    if matches!(result, ModalResult::Closed) {
+        return;
+    }
 
     if let Some(next) = navigate {
         app.dialog = Dialog::Folder(next.display().to_string());
@@ -148,7 +156,7 @@ fn rename_instance(app: &mut App, ctx: &egui::Context, old: String) {
     let mut accept = false;
     let mut cancel = false;
 
-    let (_, _) = widgets::modal(
+    let (modal_result, _) = widgets::modal(
         ctx,
         ModalSpec {
             id: "dlg_rename",
@@ -192,7 +200,7 @@ fn rename_instance(app: &mut App, ctx: &egui::Context, old: String) {
         },
     );
 
-    if cancel {
+    if cancel || matches!(modal_result, ModalResult::Closed) {
         app.acct.editing = None;
         return;
     }
@@ -248,7 +256,7 @@ fn login(app: &mut App, ctx: &egui::Context, form: LoginForm) {
     let busy = form.busy;
     let error = form.error.clone();
 
-    let (_, _) = widgets::modal(
+    let (modal_result, _) = widgets::modal(
         ctx,
         ModalSpec {
             id: "dlg_login",
@@ -293,7 +301,7 @@ fn login(app: &mut App, ctx: &egui::Context, form: LoginForm) {
         },
     );
 
-    if cancel {
+    if cancel || matches!(modal_result, ModalResult::Closed) {
         return;
     }
     if submit {
@@ -321,7 +329,7 @@ fn login(app: &mut App, ctx: &egui::Context, form: LoginForm) {
 fn confirm(app: &mut App, ctx: &egui::Context, title: String, text: String, action: ConfirmAction) {
     let mut accept = false;
     let mut cancel = false;
-    let (_, _) = widgets::modal(
+    let (modal_result, _) = widgets::modal(
         ctx,
         ModalSpec {
             id: "dlg_confirm",
@@ -342,7 +350,7 @@ fn confirm(app: &mut App, ctx: &egui::Context, title: String, text: String, acti
             }
         },
     );
-    if cancel {
+    if cancel || matches!(modal_result, ModalResult::Closed) {
         app.confirm_action = None;
         return;
     }
@@ -357,6 +365,11 @@ fn confirm(app: &mut App, ctx: &egui::Context, title: String, text: String, acti
                 app.mark_dirty();
                 app.log("账户已删除");
                 app.toast("账户已删除");
+            }
+            ConfirmAction::DeleteInstance(name) => {
+                app.delete_instance(name);
+                app.confirm_action = None;
+                return;
             }
             ConfirmAction::DeleteWorld(path) => {
                 let dir = crate::services::worlds::WorldInfo {
@@ -432,7 +445,7 @@ fn mod_detail(app: &mut App, ctx: &egui::Context) {
     let installing = detail.installing;
     let status = detail.status.clone();
 
-    let (_, _) = widgets::modal(
+    let (modal_result, _) = widgets::modal(
         ctx,
         ModalSpec {
             id: "dlg_mod_detail",
@@ -564,6 +577,7 @@ fn mod_detail(app: &mut App, ctx: &egui::Context) {
                         match app.browser.kind {
                             1 => "安装到资源包",
                             2 => "安装到光影",
+                            3 => "安装整合包",
                             _ => "安装到实例",
                         }
                     },
@@ -601,7 +615,185 @@ fn mod_detail(app: &mut App, ctx: &egui::Context) {
     if install {
         download_page::install_selected_mod(app);
     }
-    if close && !installing {
+    if (close || matches!(modal_result, ModalResult::Closed)) && !installing {
         app.mod_detail = None;
     }
+}
+
+/// 导入整合包：列出目录中的 .mrpack，也允许手动输入路径。
+fn import_pack(
+    app: &mut App,
+    ctx: &egui::Context,
+    mut dir: String,
+    mut path: String,
+    error: String,
+    busy: bool,
+) {
+    let mut cancel = false;
+    let mut accept = false;
+    let mut navigate: Option<String> = None;
+    if dir.trim().is_empty() {
+        dir = crate::services::config::base_dir().display().to_string();
+    }
+    let current = PathBuf::from(&dir);
+    let packs = crate::services::modpack::list_local_packs(&current);
+    // body 与 footer 两个闭包会同时借用，用共享可变容器存放输入框草稿
+    let draft = std::rc::Rc::new(std::cell::RefCell::new(path.clone()));
+
+    let (modal_result, _) = widgets::modal(
+        ctx,
+        ModalSpec {
+            id: "dlg_import_pack",
+            title: "导入整合包",
+            width: 680.0,
+            max_height: 560.0,
+            height: 500.0,
+        },
+        |ui| {
+            widgets::hint_wrapped(
+                ui,
+                "支持 Modrinth 格式（.mrpack）：会先安装对应 Minecraft 版本与加载器，再下载清单文件并展开 overrides。",
+            );
+            ui.add_space(8.0);
+            {
+                let mut guard = draft.borrow_mut();
+                let resp = widgets::field(ui, "整合包路径", &mut guard, "/path/to/pack.mrpack");
+                let _ = resp;
+            }
+            widgets::galley(
+                ui,
+                &format!("浏览目录：{dir}"),
+                F_CAPTION,
+                MUTED_SOFT,
+                false,
+                ui.available_width(),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if widgets::button(ui, Btn::new("上级目录", BtnKind::Ghost).h(30.0).small()) {
+                    if let Some(parent) = current.parent() {
+                        navigate = Some(parent.display().to_string());
+                    }
+                }
+                if widgets::button(ui, Btn::new("主目录", BtnKind::Ghost).h(30.0).small()) {
+                    navigate = Some(
+                        crate::services::config::base_dir().display().to_string(),
+                    );
+                }
+                if widgets::button(ui, Btn::new("示例内置目录", BtnKind::Ghost).h(30.0).small()) {
+                    navigate = Some(
+                        crate::services::config::base_dir()
+                            .join("modpacks")
+                            .display()
+                            .to_string(),
+                    );
+                }
+            });
+            ui.add_space(6.0);
+            ScrollArea::vertical()
+                .id_salt("import_pack_list")
+                .max_height(240.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if packs.is_empty() {
+                        widgets::note(ui, "该目录没有 .mrpack 文件；可手动输入完整路径。");
+                    }
+                    for p in &packs {
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let meta = crate::services::modpack::describe(p).unwrap_or_default();
+                        let selected = *draft.borrow() == p.display().to_string();
+                        let (resp, _) = widgets::list_row(ui, 48.0, selected, |ui| {
+                            ui.vertical(|ui| {
+                                widgets::galley(ui, &name, F_SMALL + 0.5, NAVY, true, 420.0);
+                                if !meta.is_empty() {
+                                    widgets::galley(ui, &meta, F_CAPTION, MUTED_SOFT, false, 520.0);
+                                }
+                            });
+                        });
+                        if resp.clicked() {
+                            *draft.borrow_mut() = p.display().to_string();
+                        }
+                        ui.add_space(3.0);
+                    }
+                });
+            widgets::error_text(ui, &error);
+            if busy {
+                ui.horizontal(|ui| {
+                    widgets::spinner(ui, 14.0, MUTED);
+                    widgets::galley(
+                        ui,
+                        "正在导入...（详情见控制台）",
+                        F_CAPTION,
+                        MUTED,
+                        false,
+                        ui.available_width() - 22.0,
+                    );
+                });
+            }
+        },
+        |ui| {
+            if widgets::button(
+                ui,
+                Btn::new("开始导入", BtnKind::Accent)
+                    .h(40.0)
+                    .enabled(!busy && !draft.borrow().trim().is_empty()),
+            ) {
+                accept = true;
+            }
+            if widgets::button(ui, Btn::new("取消", BtnKind::Secondary).h(40.0)) {
+                cancel = true;
+            }
+        },
+    );
+
+    path = draft.borrow().clone();
+    if matches!(modal_result, ModalResult::Closed) && !busy {
+        return;
+    }
+    if let Some(next) = navigate {
+        app.dialog = Dialog::ImportPack {
+            dir: next,
+            path,
+            error,
+            busy,
+        };
+        return;
+    }
+    if cancel && !busy {
+        return;
+    }
+    if accept {
+        let p = PathBuf::from(path.trim());
+        match crate::services::modpack::describe(&p) {
+            Ok(_) => {
+                app.import_modpack(p);
+                app.dialog = Dialog::ImportPack {
+                    dir,
+                    path,
+                    error: String::new(),
+                    busy: true,
+                };
+                return;
+            }
+            Err(e) => {
+                app.dialog = Dialog::ImportPack {
+                    dir,
+                    path,
+                    error: e,
+                    busy: false,
+                };
+                return;
+            }
+        }
+    }
+    app.dialog = Dialog::ImportPack {
+        dir,
+        path,
+        error,
+        busy,
+    };
 }

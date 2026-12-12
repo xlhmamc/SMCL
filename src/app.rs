@@ -18,7 +18,7 @@ use crate::services::modrinth;
 use crate::services::mods::CompatReport;
 use crate::services::{java, mods, system};
 use crate::theme::*;
-use crate::widgets::{self, Btn, BtnKind};
+use crate::widgets;
 
 // ---------------------------------------------------------------- 页面与状态
 
@@ -97,6 +97,7 @@ pub enum ConfirmAction {
     DeleteAccount(String),
     DeleteMod(PathBuf),
     DeleteWorld(std::path::PathBuf),
+    DeleteInstance(String),
 }
 
 pub enum Dialog {
@@ -109,6 +110,13 @@ pub enum Dialog {
         title: String,
         text: String,
         action: ConfirmAction,
+    },
+    /// 导入整合包：目录 + 路径输入 + 扫描到的 .mrpack
+    ImportPack {
+        dir: String,
+        path: String,
+        error: String,
+        busy: bool,
     },
 }
 
@@ -218,6 +226,9 @@ pub struct InstanceState {
     /// 崩溃诊断
     pub crash: Option<crate::services::crash::CrashAnalysis>,
     pub crash_checked: bool,
+    /// 资源包 / 光影
+    pub resourcepacks: Vec<crate::services::mods::ModEntry>,
+    pub shaderpacks: Vec<crate::services::mods::ModEntry>,
 }
 
 impl Default for InstanceState {
@@ -239,6 +250,8 @@ impl Default for InstanceState {
             updates_busy: false,
             crash: None,
             crash_checked: false,
+            resourcepacks: Vec::new(),
+            shaderpacks: Vec::new(),
         }
     }
 }
@@ -281,6 +294,12 @@ pub enum Event {
     ModUpdates(Result<Vec<crate::services::updates::ModUpdate>, String>),
     ModUpdated(Result<String, String>),
     Crash(Option<crate::services::crash::CrashAnalysis>),
+    JavaInstalled(Result<(String, String), String>),
+    PackImported(Result<(String, String), String>),
+    PackExported(Result<String, String>),
+    Resources(Vec<crate::services::mods::ModEntry>, Vec<crate::services::mods::ModEntry>),
+    InstanceDeleted(Result<String, String>),
+    SpeedTest(Vec<Option<u128>>),
     LoginOk(String, String, String, String),
     LoginFailed(String),
 }
@@ -334,6 +353,13 @@ pub struct App {
     pub run_started: Option<f64>,
     /// 首帧检查窗口是否超出显示器（记住的尺寸可能来自更大的屏幕）
     pub size_checked: bool,
+    /// Java 运行时下载
+    pub java_dl_busy: bool,
+    pub java_dl_feature: usize,
+    pub java_dl_status: String,
+    /// 下载速度测试结果（顺序同下载源索引）
+    pub speed_results: Vec<Option<u128>>,
+    pub speed_testing: bool,
 }
 
 impl App {
@@ -385,6 +411,11 @@ impl App {
             log_cache: None,
             run_started: None,
             size_checked: false,
+            java_dl_busy: false,
+            java_dl_feature: 2,
+            java_dl_status: String::new(),
+            speed_results: vec![None; 3],
+            speed_testing: false,
         };
 
         app.log_line(LogLine::launcher("Okaerinasai, Sensei!"));
@@ -809,6 +840,227 @@ impl App {
         });
     }
 
+    /// 下载并安装 Java 运行时（Adoptium Temurin）。
+    pub fn install_java(&mut self, feature: i32) {
+        if self.java_dl_busy {
+            return;
+        }
+        let tx = self.tx.clone();
+        self.java_dl_busy = true;
+        self.busy = true;
+        self.java_dl_status = format!("正在查询 Java {feature} 构建...");
+        self.log(format!("开始获取 Java {feature} 运行时（Adoptium Temurin）..."));
+        let progress: crate::services::download::ProgressFn = {
+            let tx = tx.clone();
+            Arc::new(move |done, total, text: &str| {
+                crate::app::emit(&tx, Event::Progress(done, total, text.to_owned()));
+            })
+        };
+        let log: crate::services::download::LogFn = {
+            let tx = tx.clone();
+            Arc::new(move |message: &str, level| {
+                crate::app::emit(
+                    &tx,
+                    Event::Log(LogLine::new(
+                        message.to_owned(),
+                        "@.launcher.java",
+                        level,
+                        false,
+                    )),
+                );
+            })
+        };
+        std::thread::spawn(move || {
+            let result = (|| -> Result<(String, String), String> {
+                let release = crate::services::java_dl::query_latest(feature)?;
+                let exe = crate::services::java_dl::install(
+                    &release,
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    progress,
+                    log,
+                )?;
+                let version = crate::services::java::query_version(&exe.to_string_lossy());
+                Ok((exe.to_string_lossy().into_owned(), version))
+            })();
+            crate::app::emit(&tx, Event::JavaInstalled(result));
+        });
+    }
+
+    /// 导入 .mrpack 整合包（后台线程）。
+    pub fn import_modpack(&mut self, path: std::path::PathBuf) {
+        if self.docker.installing {
+            self.toast("已有安装任务在进行");
+            return;
+        }
+        let cfg = self.cfg.clone();
+        let java = cfg
+            .selected_java_path
+            .clone()
+            .unwrap_or_else(|| "java".to_owned());
+        let tx = self.tx.clone();
+        self.docker.installing = true;
+        self.busy = true;
+        self.docker.progress = 0.0;
+        self.docker.status = format!("正在导入整合包：{}", path.display());
+        self.log(format!("开始导入整合包：{}", path.display()));
+        let progress: crate::services::download::ProgressFn = {
+            let tx = tx.clone();
+            Arc::new(move |done, total, text: &str| {
+                crate::app::emit(&tx, Event::Progress(done, total, text.to_owned()));
+            })
+        };
+        let log: crate::services::download::LogFn = {
+            let tx = tx.clone();
+            Arc::new(move |message: &str, level| {
+                crate::app::emit(
+                    &tx,
+                    Event::Log(LogLine::new(
+                        message.to_owned(),
+                        "@.launcher.modpack",
+                        level,
+                        false,
+                    )),
+                );
+            })
+        };
+        std::thread::spawn(move || {
+            let root = PathBuf::from(&cfg.minecraft_root);
+            let result = crate::services::modpack::import(
+                &path,
+                &root,
+                cfg.download_source_index,
+                cfg.threads(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                &java,
+                None,
+                progress,
+                log,
+            )
+            .map(|outcome| {
+                (
+                    outcome.instance.clone(),
+                    format!(
+                        "整合包已导入：{}（{} 个文件，{} 个覆盖文件）",
+                        outcome.instance, outcome.files, outcome.overrides
+                    ),
+                )
+            });
+            crate::app::emit(&tx, Event::PackImported(result));
+        });
+    }
+
+    /// 导出当前实例为 .mrpack。
+    pub fn export_modpack(&mut self) {
+        let instance = self.inst.name.clone();
+        if instance.is_empty() {
+            return;
+        }
+        let root = PathBuf::from(&self.cfg.minecraft_root);
+        let out_dir = self.cfg.game_dir(&instance);
+        let tx = self.tx.clone();
+        self.busy = true;
+        self.log(format!("正在导出整合包：{instance}"));
+        let log: crate::services::download::LogFn = {
+            let tx = tx.clone();
+            Arc::new(move |message: &str, level| {
+                crate::app::emit(
+                    &tx,
+                    Event::Log(LogLine::new(
+                        message.to_owned(),
+                        "@.launcher.modpack",
+                        level,
+                        false,
+                    )),
+                );
+            })
+        };
+        std::thread::spawn(move || {
+            let result = crate::services::modpack::export(&root, &instance, &out_dir, &log)
+                .map(|p| format!("已导出：{}", p.display()));
+            crate::app::emit(&tx, Event::PackExported(result));
+        });
+    }
+
+    /// 读取资源包与光影列表。
+    pub fn load_instance_resources(&mut self) {
+        let name = self.inst.name.clone();
+        if name.is_empty() {
+            return;
+        }
+        let game_dir = self.cfg.game_dir(&name);
+        let packs = crate::services::mods::list_resources(&game_dir.join("resourcepacks"), &[".zip"]);
+        let shaders =
+            crate::services::mods::list_resources(&game_dir.join("shaderpacks"), &[".zip"]);
+        self.inst.resourcepacks = packs;
+        self.inst.shaderpacks = shaders;
+    }
+
+    /// 复制实例（含存档与模组，跳过日志/natives/备份）。
+    pub fn duplicate_instance(&mut self, name: String) {
+        let versions_root = PathBuf::from(&self.cfg.minecraft_root).join("versions");
+        let mut target = format!("{name}-copy");
+        let mut n = 2;
+        while versions_root.join(&target).exists() && n < 100 {
+            target = format!("{name}-copy{n}");
+            n += 1;
+        }
+        match crate::services::system::duplicate_version(&versions_root, &name, &target, true) {
+            Ok(()) => {
+                self.toast(format!("已复制为 {target}"));
+                self.log(format!("实例 {name} 已复制为 {target}"));
+                self.cfg.selected_game_version = Some(target.clone());
+                self.selected_version = Some(target);
+                self.mark_dirty();
+                self.refresh_versions();
+            }
+            Err(e) => {
+                self.log_error(format!("复制实例失败：{e}"));
+                self.toast("复制实例失败，详见日志");
+            }
+        }
+    }
+
+    /// 删除实例目录。
+    pub fn delete_instance(&mut self, name: String) {
+        let versions_root = PathBuf::from(&self.cfg.minecraft_root).join("versions");
+        let tx = self.tx.clone();
+        self.log(format!("删除实例：{name}"));
+        std::thread::spawn(move || {
+            let result = crate::services::system::delete_version(&versions_root, &name)
+                .map(|_| name);
+            crate::app::emit(&tx, Event::InstanceDeleted(result));
+        });
+    }
+
+    /// 下载源测速：并行拉取版本清单，记录耗时。
+    pub fn run_speed_test(&mut self) {
+        if self.speed_testing {
+            return;
+        }
+        self.speed_testing = true;
+        self.speed_results = vec![None; 3];
+        let tx = self.tx.clone();
+        self.log("开始下载源测速（版本清单）...");
+        std::thread::spawn(move || {
+            let mut results: Vec<Option<u128>> = vec![None; 3];
+            let mut handles = Vec::new();
+            for source in 0..3i32 {
+                handles.push(std::thread::spawn(move || {
+                    let url = crate::services::http::manifest_url(source);
+                    let start = std::time::Instant::now();
+                    let ok = crate::services::http::get_string(url).is_ok();
+                    (source as usize, if ok { Some(start.elapsed().as_millis()) } else { None })
+                }));
+            }
+            for h in handles {
+                if let Ok((idx, ms)) = h.join() {
+                    results[idx] = ms;
+                }
+            }
+            crate::app::emit(&tx, Event::SpeedTest(results));
+        });
+    }
+
     pub fn load_resource_packs(&mut self) {
         let name = self.inst.name.clone();
         let dir = self.cfg.game_dir(&name).join("resourcepacks");
@@ -1101,6 +1353,8 @@ impl App {
                     if code == 0 {
                         self.log("游戏进程已退出，退出代码: 0");
                     } else {
+                        self.toast("游戏异常退出，正在生成诊断...");
+                        self.analyze_crash();
                         self.log_line(LogLine::new(
                             format!("游戏进程已退出，退出代码: {code}"),
                             "@.launcher.ProcessBuilder",
@@ -1205,6 +1459,102 @@ impl App {
                         ));
                     }
                     self.inst.crash = analysis;
+                }
+                Event::JavaInstalled(result) => {
+                    self.busy = false;
+                    self.java_dl_busy = false;
+                    match result {
+                        Ok((exe, version)) => {
+                            self.java_dl_status = format!("已安装 Java {version}");
+                            self.toast(format!("Java {version} 已就绪"));
+                            self.log(format!("Java 运行时安装完成：{exe}（{version}）"));
+                            self.cfg.selected_java_path = Some(exe);
+                            self.mark_dirty();
+                            self.refresh_java();
+                        }
+                        Err(e) => {
+                            self.java_dl_status = format!("安装失败：{e}");
+                            self.log_error(format!("Java 下载失败：{e}"));
+                            self.toast("Java 下载失败，详见日志");
+                        }
+                    }
+                }
+                Event::PackImported(result) => {
+                    self.busy = false;
+                    self.docker.installing = false;
+                    self.dialog = Dialog::None;
+                    match result {
+                        Ok((instance, msg)) => {
+                            self.toast(msg.clone());
+                            self.log(msg);
+                            self.cfg.selected_game_version = Some(instance.clone());
+                            self.selected_version = Some(instance);
+                            self.mark_dirty();
+                            self.refresh_versions();
+                            self.page = Page::Instance;
+                            self.ensure_instance_loaded();
+                        }
+                        Err(e) => {
+                            self.log_error(format!("整合包导入失败：{e}"));
+                            self.toast("整合包导入失败，详见日志");
+                        }
+                    }
+                }
+                Event::PackExported(result) => {
+                    self.busy = false;
+                    match result {
+                        Ok(msg) => {
+                            self.toast(msg.clone());
+                            self.log(msg);
+                        }
+                        Err(e) => {
+                            self.log_error(format!("导出整合包失败：{e}"));
+                            self.toast("导出失败，详见日志");
+                        }
+                    }
+                }
+                Event::Resources(packs, shaders) => {
+                    self.inst.resourcepacks = packs;
+                    self.inst.shaderpacks = shaders;
+                }
+                Event::InstanceDeleted(result) => {
+                    match result {
+                        Ok(name) => {
+                            self.toast(format!("实例 {name} 已删除"));
+                            self.log(format!("实例已删除：{name}"));
+                            self.selected_version = None;
+                            self.inst.name.clear();
+                            self.inst.mods.clear();
+                            self.inst.worlds.clear();
+                            self.refresh_versions();
+                        }
+                        Err(e) => {
+                            self.log_error(format!("删除实例失败：{e}"));
+                            self.toast("删除实例失败，详见日志");
+                        }
+                    }
+                }
+                Event::SpeedTest(results) => {
+                    self.speed_testing = false;
+                    self.speed_results = results;
+                    let best = self
+                        .speed_results
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| v.map(|ms| (i, ms)))
+                        .min_by_key(|(_, ms)| *ms);
+                    match best {
+                        Some((i, ms)) => {
+                            let name = match i {
+                                0 => "BMCLAPI",
+                                1 => "MCBBS",
+                                _ => "Mojang 官方",
+                            };
+                            self.toast(format!("测速完成：{name} 最快（{ms} ms）"));
+                            self.log(format!("下载源测速完成，最快：{name}（{ms} ms）"));
+                        }
+                        None => self.toast("测速失败，请检查网络"),
+                    }
                 }
                 Event::Toast(msg) => self.toast(msg),
                 Event::LoginOk(username, uuid, token, server) => {

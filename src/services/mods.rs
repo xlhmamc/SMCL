@@ -59,13 +59,14 @@ pub fn toggle(path: &Path, enable: bool) -> Result<PathBuf, String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let lower = name.to_lowercase();
     let target = if enable {
-        if name.to_lowercase().ends_with(".jar.disabled") {
+        if lower.ends_with(".disabled") {
             path.with_file_name(&name[..name.len() - 9])
         } else {
             path.to_path_buf()
         }
-    } else if name.to_lowercase().ends_with(".jar.disabled") {
+    } else if lower.ends_with(".disabled") {
         path.to_path_buf()
     } else {
         path.with_file_name(format!("{name}.disabled"))
@@ -74,6 +75,39 @@ pub fn toggle(path: &Path, enable: bool) -> Result<PathBuf, String> {
         std::fs::rename(path, &target).map_err(|e| format!("修改模组状态失败（可能被游戏占用）: {e}"))?;
     }
     Ok(target)
+}
+
+/// 资源包/光影等单文件资源（zip/jar，支持 .disabled 禁用）。
+pub fn list_resources(dir: &Path, extensions: &[&str]) -> Vec<ModEntry> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        let lower = name.to_lowercase();
+        let (enabled, matched) = if lower.ends_with(".disabled") {
+            (false, &lower[..lower.len() - 9])
+        } else {
+            (true, lower.as_str())
+        };
+        if !extensions.iter().any(|ext| matched.ends_with(ext)) {
+            continue;
+        }
+        let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+        out.push(ModEntry {
+            file_name: name,
+            path,
+            enabled,
+            size,
+        });
+    }
+    out.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    out
 }
 
 pub fn delete(path: &Path) -> Result<(), String> {

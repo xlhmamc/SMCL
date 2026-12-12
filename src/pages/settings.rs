@@ -5,7 +5,7 @@ use eframe::egui::{self, Align, Color32, Layout, Rect, ScrollArea, Sense, Ui, Ve
 use crate::app::{App, Dialog};
 use crate::services::{system, AppInfo};
 use crate::theme::*;
-use crate::widgets::{self, Btn, BtnKind};
+use crate::widgets::{self, Btn, BtnKind, Icon};
 
 pub fn ui(app: &mut App, ui: &mut Ui) {
     let rail_w = 176.0_f32;
@@ -256,6 +256,45 @@ fn launcher(app: &mut App, ui: &mut Ui) {
             app.cfg.max_download_threads = threads;
             app.mark_dirty();
         }
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if widgets::button(
+                ui,
+                Btn::new(if app.speed_testing { "测速中..." } else { "下载源测速" }, BtnKind::Secondary)
+                    .h(32.0)
+                    .small()
+                    .icon(Icon::Refresh)
+                    .enabled(!app.speed_testing),
+            ) {
+                app.run_speed_test();
+            }
+            let names = ["BMCLAPI", "MCBBS", "官方"];
+            for (i, name) in names.iter().enumerate() {
+                let text = match app.speed_results.get(i).and_then(|v| *v) {
+                    Some(ms) if ms < 900 => format!("{name} {ms} ms"),
+                    Some(ms) if ms < 2500 => format!("{name} {ms} ms（一般）"),
+                    Some(ms) => format!("{name} {ms} ms（慢）"),
+                    None => format!("{name} —"),
+                };
+                let tone = match app.speed_results.get(i).and_then(|v| *v) {
+                    Some(ms) if ms < 900 => OK_TEXT,
+                    Some(_) => Color32::from_rgb(0xa4, 0x76, 0x1a),
+                    None => MUTED_SOFT,
+                };
+                widgets::badge(ui, &text, CHIP_BG, tone);
+                if app.speed_results.get(i).and_then(|v| *v).is_some()
+                    && widgets::clickable_text(ui, "用这个", Color32::from_rgb(0x16, 0x8d, 0xc3))
+                {
+                    app.cfg.download_source_index = i as i32;
+                    app.mark_dirty();
+                    app.docker.mc.clear();
+                    app.load_manifest();
+                    app.toast(format!("下载源已切换为 {name}"));
+                }
+            }
+        });
+        widgets::hint_wrapped(ui, "测速会分别请求三个源的版本清单并比较耗时，结果仅反映当前网络。");
     });
 
     group(ui, "启动行为", |ui| {

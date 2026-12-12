@@ -294,6 +294,86 @@ pub fn rename_version_dir(versions_root: &Path, old: &str, new: &str) -> Result<
     result
 }
 
+/// 删除实例目录（含存档、模组、配置；不可恢复）。
+pub fn delete_version(versions_root: &Path, name: &str) -> Result<(), String> {
+    let dir = versions_root.join(name);
+    if !dir.is_dir() {
+        return Err(format!("未找到实例目录：versions/{name}"));
+    }
+    std::fs::remove_dir_all(&dir).map_err(|e| format!("删除实例失败: {e}"))
+}
+
+/// 复制实例：复制目录与全部内容（可选包含存档），并把 JSON 的 id 改成新名称。
+pub fn duplicate_version(
+    versions_root: &Path,
+    old: &str,
+    new: &str,
+    include_worlds: bool,
+) -> Result<(), String> {
+    let src = versions_root.join(old);
+    let dst = versions_root.join(new);
+    if !src.is_dir() {
+        return Err(format!("未找到实例目录：versions/{old}"));
+    }
+    if dst.exists() {
+        return Err(format!("目标实例名已存在：versions/{new}"));
+    }
+    copy_dir_filtered(&src, &dst, include_worlds)?;
+
+    // 重命名 JSON/Jar 并改写 id
+    let old_json = dst.join(format!("{old}.json"));
+    let new_json = dst.join(format!("{new}.json"));
+    if old_json.exists() {
+        let _ = std::fs::rename(&old_json, &new_json);
+        if let Ok(text) = std::fs::read_to_string(&new_json) {
+            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) {
+                v["id"] = serde_json::Value::String(new.to_owned());
+                if let Ok(out) = serde_json::to_string_pretty(&v) {
+                    let _ = std::fs::write(&new_json, out);
+                }
+            }
+        }
+    }
+    let old_jar = dst.join(format!("{old}.jar"));
+    let new_jar = dst.join(format!("{new}.jar"));
+    if old_jar.exists() {
+        let _ = std::fs::rename(&old_jar, &new_jar);
+    }
+    Ok(())
+}
+
+fn copy_dir_filtered(src: &Path, dst: &Path, include_worlds: bool) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("创建目录失败: {e}"))?;
+    let entries = std::fs::read_dir(src).map_err(|e| format!("读取目录失败: {e}"))?;
+    for e in entries.flatten() {
+        let path = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        if matches!(
+            name.as_str(),
+            "natives" | "logs" | "crash-reports" | "backups" | "cache"
+        ) {
+            continue;
+        }
+        if !include_worlds && name == "saves" {
+            continue;
+        }
+        let target = dst.join(&name);
+        if path.is_dir() {
+            copy_dir_filtered(&path, &target, include_worlds)?;
+        } else {
+            std::fs::copy(&path, &target)
+                .map_err(|e| format!("复制 {name} 失败: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// 实例自定义图标（实例目录下的 icon.png）。
+pub fn instance_icon(game_dir: &Path) -> Option<Vec<u8>> {
+    let path = game_dir.join("icon.png");
+    std::fs::read(&path).ok().filter(|d| !d.is_empty())
+}
+
 pub fn list_version_dirs(versions_root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(entries) = std::fs::read_dir(versions_root) {
