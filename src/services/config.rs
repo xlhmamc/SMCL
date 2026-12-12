@@ -162,13 +162,67 @@ impl LauncherConfig {
     }
 }
 
-/// 启动器所在目录（便携式布局：配置与日志跟随可执行文件）。
+/// 启动器数据目录：优先便携式（可执行文件同级），不可写时回落到系统用户配置目录。
 pub fn base_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            });
+        if is_writable(&exe_dir) {
+            exe_dir
+        } else {
+            let fallback = user_config_dir();
+            let _ = std::fs::create_dir_all(&fallback);
+            eprintln!(
+                "[config] {} 不可写，改用用户配置目录 {}",
+                exe_dir.display(),
+                fallback.display()
+            );
+            fallback
+        }
+    })
+    .clone()
+}
+
+fn is_writable(dir: &PathBuf) -> bool {
+    let probe = dir.join(".smcl-write-test");
+    match std::fs::write(&probe, b"1") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn user_config_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("SMCL");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("SMCL");
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg).join("smcl");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".config").join("smcl");
+    }
+    PathBuf::from(".smcl")
 }
 
 pub fn config_path() -> PathBuf {
