@@ -1,0 +1,296 @@
+//! 配置持久化：`config.json` 与实例级 `instance_settings.json`。
+//!
+//! 字段名保持原版 PascalCase 结构，已有的配置文件可直接沿用。
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccountModel {
+    #[serde(rename = "Username")]
+    pub username: String,
+    #[serde(rename = "Uuid")]
+    pub uuid: String,
+    #[serde(rename = "AccessToken")]
+    pub access_token: String,
+    #[serde(rename = "AccountType")]
+    pub account_type: String,
+    #[serde(rename = "YggdrasilServerUrl")]
+    pub yggdrasil_server_url: Option<String>,
+    #[serde(rename = "SkinPath")]
+    pub skin_path: Option<String>,
+}
+
+impl Default for AccountModel {
+    fn default() -> Self {
+        Self {
+            username: String::new(),
+            uuid: String::new(),
+            access_token: "0".to_owned(),
+            account_type: "离线账户".to_owned(),
+            yggdrasil_server_url: None,
+            skin_path: None,
+        }
+    }
+}
+
+impl AccountModel {
+    pub fn offline(name: &str) -> Self {
+        Self {
+            username: name.to_owned(),
+            uuid: generate_offline_uuid(name),
+            access_token: "0".to_owned(),
+            account_type: "离线账户".to_owned(),
+            yggdrasil_server_url: None,
+            skin_path: None,
+        }
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.account_type == "离线账户"
+    }
+
+    /// 启动时传给 --userType 的值
+    pub fn user_type(&self) -> &'static str {
+        if self.is_offline() { "Legacy" } else { "msa" }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LauncherConfig {
+    #[serde(rename = "MinecraftRoot")]
+    pub minecraft_root: String,
+    #[serde(rename = "SelectedGameVersion")]
+    pub selected_game_version: Option<String>,
+    #[serde(rename = "SelectedJavaPath")]
+    pub selected_java_path: Option<String>,
+    #[serde(rename = "MaxMemory")]
+    pub max_memory: String,
+    #[serde(rename = "IsSimplifiedLogEnabled")]
+    pub is_simplified_log_enabled: bool,
+    #[serde(rename = "Accounts")]
+    pub accounts: Vec<AccountModel>,
+    #[serde(rename = "SelectedAccountUuid")]
+    pub selected_account_uuid: Option<String>,
+    #[serde(rename = "VersionIsolationIndex")]
+    pub version_isolation_index: i32,
+    #[serde(rename = "JvmArgs")]
+    pub jvm_args: String,
+    #[serde(rename = "DownloadSourceIndex")]
+    pub download_source_index: i32,
+    #[serde(rename = "MaxDownloadThreads")]
+    pub max_download_threads: i32,
+    #[serde(rename = "GameLaunchBehaviorIndex")]
+    pub game_launch_behavior_index: i32,
+    #[serde(rename = "AutoOpenConsole")]
+    pub auto_open_console: bool,
+    #[serde(rename = "AutoCheckUpdates")]
+    pub auto_check_updates: bool,
+    #[serde(rename = "HideInheritedVanilla")]
+    pub hide_inherited_vanilla: bool,
+    /// 新增：减少动态效果（背景呼吸、弹窗入场、按下缩放）
+    #[serde(rename = "ReduceMotion")]
+    pub reduce_motion: bool,
+}
+
+impl Default for LauncherConfig {
+    fn default() -> Self {
+        Self {
+            minecraft_root: base_dir().join(".minecraft").to_string_lossy().into_owned(),
+            selected_game_version: None,
+            selected_java_path: None,
+            max_memory: "4096".to_owned(),
+            is_simplified_log_enabled: false,
+            accounts: Vec::new(),
+            selected_account_uuid: None,
+            version_isolation_index: 0,
+            jvm_args: String::new(),
+            download_source_index: 0,
+            max_download_threads: 6,
+            game_launch_behavior_index: 0,
+            auto_open_console: false,
+            auto_check_updates: true,
+            hide_inherited_vanilla: true,
+            reduce_motion: false,
+        }
+    }
+}
+
+impl LauncherConfig {
+    /// 生效内存（MB）：非法值回落到 4096。
+    pub fn memory_mb(&self) -> i64 {
+        self.max_memory.trim().parse::<i64>().unwrap_or(4096).max(512)
+    }
+
+    pub fn threads(&self) -> usize {
+        self.max_download_threads.clamp(1, 64) as usize
+    }
+
+    pub fn isolated(&self) -> bool {
+        self.version_isolation_index == 0
+    }
+
+    pub fn selected_account(&self) -> Option<&AccountModel> {
+        if let Some(uuid) = &self.selected_account_uuid {
+            if let Some(a) = self.accounts.iter().find(|a| &a.uuid == uuid) {
+                return Some(a);
+            }
+        }
+        self.accounts.first()
+    }
+
+    /// 指定实例的 mods 目录（考虑版本隔离）。
+    pub fn mods_dir(&self, instance: &str) -> PathBuf {
+        let root = PathBuf::from(&self.minecraft_root);
+        if self.isolated() {
+            root.join("versions").join(instance).join("mods")
+        } else {
+            root.join("mods")
+        }
+    }
+
+    /// 指定实例的游戏工作目录。
+    pub fn game_dir(&self, instance: &str) -> PathBuf {
+        let root = PathBuf::from(&self.minecraft_root);
+        if self.isolated() {
+            root.join("versions").join(instance)
+        } else {
+            root
+        }
+    }
+}
+
+/// 启动器所在目录（便携式布局：配置与日志跟随可执行文件）。
+pub fn base_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+pub fn config_path() -> PathBuf {
+    base_dir().join("config.json")
+}
+
+pub fn log_dir() -> PathBuf {
+    base_dir().join("logs")
+}
+
+pub fn service_log_path() -> PathBuf {
+    log_dir().join("forge-install.log")
+}
+
+pub fn load() -> LauncherConfig {
+    let path = config_path();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        match serde_json::from_str::<LauncherConfig>(&text) {
+            Ok(cfg) => return cfg,
+            Err(e) => eprintln!("[config] 解析失败 {path:?}: {e}，回退到默认配置"),
+        }
+    }
+    LauncherConfig::default()
+}
+
+pub fn save(cfg: &LauncherConfig) {
+    let path = config_path();
+    match serde_json::to_string_pretty(cfg) {
+        Ok(json) => {
+            if let Err(e) = std::fs::write(&path, json) {
+                eprintln!("[config] 写入失败 {path:?}: {e}");
+            }
+        }
+        Err(e) => eprintln!("[config] 序列化失败: {e}"),
+    }
+}
+
+/// 标准离线 UUID：MD5("OfflinePlayer:<name>") 强制 v3 位。
+pub fn generate_offline_uuid(username: &str) -> String {
+    let digest = md5::compute(format!("OfflinePlayer:{username}").as_bytes());
+    let mut b = digest.0;
+    b[6] = (b[6] & 0x0f) | 0x30;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let hex = b
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<Vec<_>>()
+        .join("");
+    hex
+}
+
+// ---------------- 实例级配置 ----------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InstanceConfig {
+    #[serde(rename = "UseCustomSettings")]
+    pub use_custom_settings: bool,
+    #[serde(rename = "CustomMemory")]
+    pub custom_memory: i32,
+    #[serde(rename = "CustomJvmArgs")]
+    pub custom_jvm_args: String,
+    #[serde(rename = "CustomMcArgs")]
+    pub custom_mc_args: String,
+}
+
+impl Default for InstanceConfig {
+    fn default() -> Self {
+        Self {
+            use_custom_settings: false,
+            custom_memory: 4096,
+            custom_jvm_args: String::new(),
+            custom_mc_args: String::new(),
+        }
+    }
+}
+
+pub fn instance_config_path(minecraft_root: &str, instance: &str) -> PathBuf {
+    PathBuf::from(minecraft_root)
+        .join("versions")
+        .join(instance)
+        .join("instance_settings.json")
+}
+
+pub fn load_instance_config(minecraft_root: &str, instance: &str) -> InstanceConfig {
+    let path = instance_config_path(minecraft_root, instance);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_instance_config(minecraft_root: &str, instance: &str, cfg: &InstanceConfig) {
+    let path = instance_config_path(minecraft_root, instance);
+    if !path.parent().map(|p| p.exists()).unwrap_or(false) {
+        return; // 实例目录不存在时不写文件
+    }
+    if let Ok(json) = serde_json::to_string_pretty(cfg) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+/// 追加服务日志（Forge 安装、下载诊断），超过 5MB 轮转。
+pub fn append_service_log(source: &str, level: &str, message: &str) {
+    use std::io::Write;
+    let path = service_log_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let line = format!(
+        "[{}] [{}/{}] {}\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+        source,
+        level,
+        message
+    );
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 5 * 1024 * 1024 {
+            let _ = std::fs::rename(&path, path.with_extension("log.old"));
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}

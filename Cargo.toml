@@ -1,0 +1,40 @@
+[package]
+name = "smcl"
+version = "0.2.0"
+edition = "2024"
+description = "Schale Minecraft Launcher — Blue Archive style Minecraft launcher"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/xlhmamc/SMCL.git"
+rust-version = "1.85"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "wayland",
+    "x11",
+] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ureq = { version = "3.6", default-features = false, features = [
+    "rustls-no-provider",
+    "rustls-webpki-roots",
+] }
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+sha1 = "0.11"
+md5 = "0.8"
+image = { version = "0.25", default-features = false, features = ["png"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+ttf-parser = "0.25"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

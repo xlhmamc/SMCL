@@ -1,0 +1,1186 @@
+//! 应用外壳：状态、后台事件总线、顶栏 / 底部导航 / 背景 / 提示 / 弹窗调度。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, atomic::AtomicBool};
+
+use eframe::egui::{
+    self, Align, Align2, Color32, Id, Layout, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2,
+};
+
+use crate::paint;
+use crate::services::config::{self, LauncherConfig};
+use crate::services::download::ManifestItem;
+use crate::services::launch::RunningGame;
+use crate::services::log::{LogLevel, LogLine};
+use crate::services::modrinth;
+use crate::services::mods::CompatReport;
+use crate::services::{java, mods, system};
+use crate::theme::*;
+use crate::widgets::{self, Btn, BtnKind};
+
+// ---------------------------------------------------------------- 页面与状态
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Home,
+    Download,
+    Instance,
+    Settings,
+    Accounts,
+}
+
+impl Page {
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::Home => "主页",
+            Self::Download => "下载",
+            Self::Instance => "实例",
+            Self::Settings => "设置",
+            Self::Accounts => "账户",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DlTab {
+    Minecraft,
+    Mods,
+    Java,
+    Packs,
+}
+
+#[derive(Clone)]
+pub struct ModRow {
+    pub file_name: String,
+    pub path: PathBuf,
+    pub enabled: bool,
+    pub size: u64,
+    pub project_id: String,
+    pub icon: Option<String>,
+}
+
+pub struct BrowseHit {
+    pub hit: modrinth::SearchHit,
+    pub icon: Option<String>,
+}
+
+pub struct DetailState {
+    pub project_id: String,
+    pub mc: String,
+    pub title: String,
+    pub description: String,
+    pub icon: Option<String>,
+    pub groups: Vec<modrinth::VersionGroup>,
+    pub expanded: Vec<bool>,
+    pub selected: Option<modrinth::ModVersion>,
+    pub loading: bool,
+    pub installing: bool,
+    pub status: String,
+}
+
+impl DetailState {
+    pub fn current_mc(&self) -> &str {
+        &self.mc
+    }
+}
+
+pub struct LoginForm {
+    pub username: String,
+    pub password: String,
+    pub error: String,
+    pub busy: bool,
+}
+
+pub enum ConfirmAction {
+    DeleteAccount(String),
+    DeleteMod(PathBuf),
+}
+
+pub enum Dialog {
+    None,
+    Folder(String),
+    RenameInstance(String),
+    Login(LoginForm),
+    ModDetail,
+    Confirm {
+        title: String,
+        text: String,
+        action: ConfirmAction,
+    },
+}
+
+pub struct Docker {
+    pub mc: Vec<ManifestItem>,
+    pub mc_filter: String,
+    pub mc_selected: Option<String>,
+    pub loader: usize, // 0=原版 1=Fabric 2=Forge
+    pub loader_versions: Vec<String>,
+    pub loader_builds: Vec<i64>,
+    pub loader_selected: Option<String>,
+    pub custom_name: String,
+    pub fabric_api: bool,
+    pub installing: bool,
+    pub progress: f32,
+    pub status: String,
+    pub status_error: bool,
+}
+
+impl Default for Docker {
+    fn default() -> Self {
+        Self {
+            mc: Vec::new(),
+            mc_filter: String::new(),
+            mc_selected: None,
+            loader: 0,
+            loader_versions: Vec::new(),
+            loader_builds: Vec::new(),
+            loader_selected: None,
+            custom_name: String::new(),
+            fabric_api: true,
+            installing: false,
+            progress: 0.0,
+            status: String::new(),
+            status_error: false,
+        }
+    }
+}
+
+pub struct Browser {
+    pub query: String,
+    pub hits: Vec<BrowseHit>,
+    pub total: i64,
+    pub page: i32,
+    pub pages: i32,
+    pub loading: bool,
+    pub status: String,
+}
+
+impl Default for Browser {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            hits: Vec::new(),
+            total: 0,
+            page: 1,
+            pages: 1,
+            loading: false,
+            status: String::new(),
+        }
+    }
+}
+
+pub struct PacksState {
+    pub items: Vec<(String, u64)>,
+}
+
+impl Default for PacksState {
+    fn default() -> Self {
+        Self { items: Vec::new() }
+    }
+}
+
+pub struct InstanceState {
+    pub name: String,
+    pub tab: usize, // 0=游戏配置 1=模组管理
+    pub cfg: config::InstanceConfig,
+    pub mods: Vec<ModRow>,
+    pub compat: CompatReport,
+    pub status: String,
+    pub status_error: bool,
+}
+
+impl Default for InstanceState {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            tab: 0,
+            cfg: config::InstanceConfig::default(),
+            mods: Vec::new(),
+            compat: CompatReport::default(),
+            status: String::new(),
+            status_error: false,
+        }
+    }
+}
+
+pub struct AccountsState {
+    pub editing: Option<(String, String)>, // (uuid, 编辑中的名字)
+}
+
+// ---------------------------------------------------------------- 事件
+
+/// 后台线程发送事件后必须唤醒 UI（egui 是反应式重绘）。
+static REPAINT_CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+
+pub fn emit(tx: &Sender<Event>, event: Event) {
+    let _ = tx.send(event);
+    if let Some(ctx) = REPAINT_CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
+pub enum Event {
+    Log(LogLine),
+    Versions(Vec<String>),
+    Java(Vec<java::JavaInfo>),
+    Manifest(Result<Vec<ManifestItem>, String>),
+    LoaderVersions(Vec<String>, Vec<i64>),
+    Progress(usize, usize, String),
+    Install(Option<String>, Result<String, String>),
+    Search(Result<(Vec<modrinth::SearchHit>, i64), String>),
+    ModGroups(String, Vec<modrinth::VersionGroup>),
+    ModInstalled(Result<String, String>),
+    Icon(String, Vec<u8>),
+    Mods(Vec<ModRow>, CompatReport),
+    GameExit(i32),
+    Toast(String),
+    Launched(u32),
+    LoginOk(String, String, String, String),
+    LoginFailed(String),
+}
+
+// ---------------------------------------------------------------- App
+
+pub struct App {
+    pub cfg: LauncherConfig,
+    pub page: Page,
+    pub dl_tab: DlTab,
+    pub logs: Vec<LogLine>,
+    pub simple_log: bool,
+    pub toast: Option<(String, f64)>,
+    pub logo: Option<TextureHandle>,
+    pub textures: HashMap<String, TextureHandle>,
+    pub pending_icons: Vec<(String, Vec<u8>)>,
+
+    pub tx: Sender<Event>,
+    pub rx: Receiver<Event>,
+
+    pub versions: Vec<String>,
+    pub java_list: Vec<java::JavaInfo>,
+    pub java_input: String,
+    pub selected_version: Option<String>,
+    pub launching: bool,
+    pub game: Option<RunningGame>,
+
+    pub docker: Docker,
+    pub browser: Browser,
+    pub packs: PacksState,
+    pub inst: InstanceState,
+    pub settings_tab: usize,
+    pub acct: AccountsState,
+
+    pub dialog: Dialog,
+    pub mod_detail: Option<DetailState>,
+    pub confirm_action: Option<ConfirmAction>,
+    pub cfg_dirty: bool,
+    pub busy: bool,
+    /// 安装/下载共用的取消标记
+    pub cancel: Arc<AtomicBool>,
+    pub scroll_logs_to_bottom: bool,
+    pub account_busy: bool,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        crate::theme::install_fonts(&cc.egui_ctx);
+        crate::theme::configure_style(&cc.egui_ctx);
+
+        let _ = REPAINT_CTX.set(cc.egui_ctx.clone());
+        let cfg = config::load();
+        let (tx, rx) = channel();
+
+        let logo = load_texture(&cc.egui_ctx, "smcl-logo", include_bytes!("../assets/brand/smcl-logo.png"));
+
+        let mut app = Self {
+            java_input: cfg.selected_java_path.clone().unwrap_or_default(),
+            selected_version: cfg.selected_game_version.clone(),
+            simple_log: cfg.is_simplified_log_enabled,
+            cfg,
+            page: Page::Home,
+            dl_tab: DlTab::Minecraft,
+            logs: Vec::new(),
+            toast: None,
+            logo,
+            textures: HashMap::new(),
+            pending_icons: Vec::new(),
+            tx,
+            rx,
+            versions: Vec::new(),
+            java_list: Vec::new(),
+            launching: false,
+            game: None,
+            docker: Docker::default(),
+            browser: Browser::default(),
+            packs: PacksState::default(),
+            inst: InstanceState::default(),
+            settings_tab: 0,
+            acct: AccountsState { editing: None },
+            dialog: Dialog::None,
+            mod_detail: None,
+            confirm_action: None,
+            cfg_dirty: false,
+            busy: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            scroll_logs_to_bottom: true,
+            account_busy: false,
+        };
+
+        app.log_line(LogLine::launcher("Okaerinasai, Sensei!"));
+        app.log_line(LogLine::launcher("SMCL 已启动（Rust + egui 重写版）"));
+        app.log_line(LogLine::launcher(crate::services::launch::os_note()));
+        app.log_line(LogLine::launcher(format!(
+            "游戏根目录：{}",
+            app.cfg.minecraft_root
+        )));
+        app.log_line(LogLine::launcher(format!(
+            "详细日志：{}",
+            config::service_log_path().display()
+        )));
+
+        app.refresh_java();
+        app.refresh_versions();
+        app.ensure_instance_loaded();
+        if app.cfg.auto_check_updates {
+            app.load_manifest();
+        }
+
+        // 开发/截图定位用：SMCL_START_PAGE=download|download-mods|download-java|
+        // download-packs|instance|instance-mods|settings|settings2|accounts|dialog-*
+        if let Ok(page) = std::env::var("SMCL_START_PAGE") {
+            match page.as_str() {
+                "download" => app.page = Page::Download,
+                "download-mods" => {
+                    app.page = Page::Download;
+                    app.dl_tab = DlTab::Mods;
+                }
+                "download-java" => {
+                    app.page = Page::Download;
+                    app.dl_tab = DlTab::Java;
+                }
+                "download-packs" => {
+                    app.page = Page::Download;
+                    app.dl_tab = DlTab::Packs;
+                }
+                "instance" => app.page = Page::Instance,
+                "instance-mods" => {
+                    app.page = Page::Instance;
+                    app.inst.tab = 1;
+                }
+                "settings" => app.page = Page::Settings,
+                "settings2" => {
+                    app.page = Page::Settings;
+                    app.settings_tab = 1;
+                }
+                "accounts" => app.page = Page::Accounts,
+                "dialog-folder" => {
+                    app.page = Page::Settings;
+                    app.dialog = Dialog::Folder(app.cfg.minecraft_root.clone());
+                }
+                "dialog-login" => {
+                    app.page = Page::Accounts;
+                    app.dialog = Dialog::Login(LoginForm {
+                        username: String::new(),
+                        password: String::new(),
+                        error: "账号或密码错误".to_owned(),
+                        busy: false,
+                    });
+                }
+                "dialog-detail" => {
+                    app.page = Page::Download;
+                    app.dl_tab = DlTab::Mods;
+                    crate::pages::download::open_detail_by_id(
+                        &mut app,
+                        "AANobbMI",
+                        "Sodium",
+                        "现代化渲染优化模组，大幅提升帧率。",
+                        None,
+                    );
+                }
+                "dialog-confirm" => {
+                    app.page = Page::Accounts;
+                    app.dialog = Dialog::Confirm {
+                        title: "删除账户".to_owned(),
+                        text: "确定删除账户「Steve_101」吗？".to_owned(),
+                        action: ConfirmAction::DeleteAccount(String::new()),
+                    };
+                }
+                _ => {}
+            }
+        }
+        app
+    }
+
+    // ---------------- 基础工具 ----------------
+
+    pub fn log_line(&mut self, line: LogLine) {
+        crate::services::log::append_main_log(std::slice::from_ref(&line));
+        self.logs.push(line);
+        if self.logs.len() > 4000 {
+            self.logs.drain(0..1000);
+        }
+        self.scroll_logs_to_bottom = true;
+    }
+
+    pub fn log(&mut self, message: impl Into<String>) {
+        self.log_line(LogLine::launcher(message));
+    }
+
+    pub fn log_error(&mut self, message: impl Into<String>) {
+        self.log_line(LogLine::error(message));
+    }
+
+    pub fn toast(&mut self, message: impl Into<String>) {
+        let time = 0.0;
+        self.toast = Some((message.into(), time));
+    }
+
+    pub fn save_cfg(&mut self) {
+        config::save(&self.cfg);
+        self.cfg_dirty = false;
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.cfg_dirty = true;
+    }
+
+    // ---------------- 数据刷新 ----------------
+
+    pub fn refresh_versions(&mut self) {
+        let root = self.cfg.minecraft_root.clone();
+        let hide = self.cfg.hide_inherited_vanilla;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let versions_root = PathBuf::from(&root).join("versions");
+            let raw = system::list_version_dirs(&versions_root);
+            let mut inherited_bases: Vec<String> = Vec::new();
+            for v in &raw {
+                let json = versions_root.join(v).join(format!("{v}.json"));
+                if let Some(base) = system::read_inherits_from(&json) {
+                    inherited_bases.push(base);
+                }
+            }
+            let mut out = Vec::new();
+            for v in raw {
+                let lower = v.to_lowercase();
+                let is_loader = lower.contains("fabric")
+                    || lower.contains("forge")
+                    || lower.contains("neoforge")
+                    || lower.contains("quilt");
+                if hide && inherited_bases.contains(&v) && !is_loader {
+                    continue;
+                }
+                out.push(v);
+            }
+            crate::app::emit(&tx, Event::Versions(out));
+        });
+    }
+
+    pub fn refresh_java(&mut self) {
+        let root = self.cfg.minecraft_root.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let list = java::scan_all(&root);
+            crate::app::emit(&tx, Event::Java(list));
+        });
+    }
+
+    pub fn load_manifest(&mut self) {
+        let source = self.cfg.download_source_index;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::services::download::fetch_manifest(source).map(|mut list| {
+                list.retain(|v| v.kind == "release");
+                list
+            });
+            crate::app::emit(&tx, Event::Manifest(result));
+        });
+    }
+
+    pub fn ensure_instance_loaded(&mut self) {
+        let Some(name) = self.selected_version.clone() else {
+            return;
+        };
+        if self.inst.name != name {
+            self.inst.name = name.clone();
+            self.inst.cfg = config::load_instance_config(&self.cfg.minecraft_root, &name);
+            self.refresh_mods();
+        }
+    }
+
+    pub fn refresh_mods(&mut self) {
+        let name = self.inst.name.clone();
+        if name.is_empty() {
+            self.inst.mods.clear();
+            return;
+        }
+        let root = self.cfg.minecraft_root.clone();
+        let mods_dir = self.cfg.mods_dir(&name);
+        let versions_dir = PathBuf::from(&root).join("versions").join(&name);
+        let tx = self.tx.clone();
+        let isolated = self.cfg.isolated();
+        std::thread::spawn(move || {
+            let dir = if isolated { mods_dir } else { mods_dir };
+            let entries = mods::list(&dir);
+            let mut rows = Vec::new();
+            for e in entries {
+                let infos = mods::read_fabric_infos(&e.path);
+                let project_id = String::new();
+                let _ = infos;
+                rows.push(ModRow {
+                    file_name: e.file_name,
+                    path: e.path,
+                    enabled: e.enabled,
+                    size: e.size,
+                    project_id,
+                    icon: None,
+                });
+            }
+            let compat = mods::check_compat(&versions_dir, &name, &dir);
+            crate::app::emit(&tx, Event::Mods(rows, compat));
+        });
+    }
+
+    pub fn load_resource_packs(&mut self) {
+        let name = self.inst.name.clone();
+        let dir = self.cfg.game_dir(&name).join("resourcepacks");
+        let mut items = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                if let Ok(meta) = e.metadata() {
+                    if meta.is_file() {
+                        items.push((e.file_name().to_string_lossy().into_owned(), meta.len()));
+                    }
+                }
+            }
+        }
+        items.sort();
+        self.packs.items = items;
+    }
+
+    pub fn select_version(&mut self, name: Option<String>) {
+        self.selected_version = name.clone();
+        self.cfg.selected_game_version = name.clone();
+        self.cfg_dirty = true;
+        if let Some(name) = name {
+            self.inst.name = name.clone();
+            self.inst.cfg = config::load_instance_config(&self.cfg.minecraft_root, &name);
+            self.refresh_mods();
+            self.load_resource_packs();
+            if let Some(java) = &self.cfg.selected_java_path {
+                let ver = self
+                    .java_list
+                    .iter()
+                    .find(|j| &j.path == java)
+                    .map(|j| j.version.clone())
+                    .unwrap_or_else(|| java::query_version(java));
+                if let Some(line) =
+                    crate::services::launch::java_hint(&self.cfg.minecraft_root, &name, &ver)
+                {
+                    self.log_line(line);
+                }
+            }
+        }
+    }
+
+    pub fn selected_account_name(&self) -> String {
+        self.cfg
+            .selected_account()
+            .map(|a| a.username.clone())
+            .unwrap_or_else(|| "未登录账号".to_owned())
+    }
+
+    pub fn ensure_icon(&mut self, ctx: &egui::Context, key: &str, bytes: &[u8]) {
+        if self.textures.contains_key(key) {
+            return;
+        }
+        if let Some(tex) = load_texture_from_bytes(ctx, key, bytes) {
+            self.textures.insert(key.to_owned(), tex);
+        }
+    }
+
+    pub fn texture(&self, key: &str) -> Option<&TextureHandle> {
+        self.textures.get(key)
+    }
+
+    // ---------------- 事件处理 ----------------
+
+    fn drain_events(&mut self, ctx: &egui::Context) {
+        let mut repaint = false;
+        while let Ok(event) = self.rx.try_recv() {
+            repaint = true;
+            match event {
+                Event::Log(line) => {
+                    crate::services::log::append_main_log(std::slice::from_ref(&line));
+                    self.logs.push(line);
+                    self.scroll_logs_to_bottom = true;
+                }
+                Event::Versions(list) => {
+                    self.versions = list;
+                    let keep = self
+                        .selected_version
+                        .clone()
+                        .filter(|v| self.versions.contains(v));
+                    let next = keep.or_else(|| self.versions.first().cloned());
+                    if next != self.selected_version || self.inst.name.is_empty() {
+                        self.select_version(next);
+                    }
+                    self.log(format!("版本列表刷新完成，共 {} 个实例", self.versions.len()));
+                }
+                Event::Java(list) => {
+                    self.log(format!("检测到 {} 个 Java 运行时", list.len()));
+                    for j in &list {
+                        self.log(format!(" - JDK ({}): {}", j.version, j.path));
+                    }
+                    self.java_list = list;
+                    if self.cfg.selected_java_path.is_none() {
+                        if let Some(first) = self.java_list.first() {
+                            self.cfg.selected_java_path = Some(first.path.clone());
+                            self.java_input = first.path.clone();
+                            self.cfg_dirty = true;
+                        }
+                    }
+                }
+                Event::Manifest(result) => match result {
+                    Ok(list) => {
+                        self.log(format!("版本清单加载完成，共 {} 个正式版", list.len()));
+                        self.docker.mc = list;
+                    }
+                    Err(e) => {
+                        self.docker.status = format!("版本清单获取失败：{e}");
+                        self.docker.status_error = true;
+                        self.log_error(format!("版本清单获取失败：{e}"));
+                    }
+                },
+                Event::LoaderVersions(versions, builds) => {
+                    self.docker.loader_versions = versions;
+                    self.docker.loader_builds = builds;
+                    self.docker.loader_selected = self.docker.loader_versions.first().cloned();
+                    if self.docker.loader_versions.is_empty() {
+                        self.docker.status = "未找到适合该游戏版本的加载器版本".to_owned();
+                        self.docker.status_error = true;
+                    }
+                }
+                Event::Progress(done, total, text) => {
+                    self.busy = true;
+                    let pct = if total == 0 {
+                        0.0
+                    } else {
+                        done as f32 / total as f32 * 100.0
+                    };
+                    self.docker.progress = pct;
+                    self.docker.status = if total > 1 {
+                        format!("[{done}/{total}] {text}")
+                    } else {
+                        text
+                    };
+                }
+                Event::Install(installed, result) => {
+                    self.busy = false;
+                    self.docker.installing = false;
+                    match result {
+                        Ok(msg) => {
+                            self.docker.status = msg.clone();
+                            self.docker.status_error = false;
+                            self.log(msg.clone());
+                            self.toast(msg);
+                            self.docker.progress = 100.0;
+                            if let Some(name) = installed {
+                                self.cfg.selected_game_version = Some(name.clone());
+                                self.selected_version = Some(name);
+                                self.mark_dirty();
+                            }
+                            self.refresh_versions();
+                        }
+                        Err(e) => {
+                            self.docker.status = e.clone();
+                            self.docker.status_error = true;
+                            self.log_error(format!("安装失败：{e}"));
+                            self.toast("安装失败，详见日志");
+                        }
+                    }
+                }
+                Event::Search(result) => {
+                    self.browser.loading = false;
+                    match result {
+                        Ok((hits, total)) => {
+                            self.browser.total = total;
+                            self.browser.pages = ((total as f32) / 20.0).ceil().max(1.0) as i32;
+                            self.browser.hits = hits
+                                .into_iter()
+                                .map(|hit| BrowseHit {
+                                    icon: if hit.icon_url.is_empty() {
+                                        None
+                                    } else {
+                                        Some(hit.icon_url.clone())
+                                    },
+                                    hit,
+                                })
+                                .collect();
+                            self.browser.status = format!(
+                                "共 {} 个模组，第 {}/{} 页",
+                                self.browser.total, self.browser.page, self.browser.pages
+                            );
+                            // 逐个拉取图标
+                            let hits: Vec<(String, String)> = self
+                                .browser
+                                .hits
+                                .iter()
+                                .map(|h| (h.hit.project_id.clone(), h.hit.icon_url.clone()))
+                                .filter(|(_, url)| !url.is_empty())
+                                .collect();
+                            let tx = self.tx.clone();
+                            std::thread::spawn(move || {
+                                for (pid, url) in hits {
+                                    if let Ok(bytes) = crate::services::http::get_bytes(&url) {
+                                        crate::app::emit(&tx, Event::Icon(pid, bytes));
+                                    }
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            self.browser.status = format!("搜索失败：{e}");
+                            self.log_error(format!("Modrinth 搜索失败：{e}"));
+                        }
+                    }
+                }
+                Event::ModGroups(project_id, groups) => {
+                    if self.mod_detail.is_some() {
+                        if let Some(detail) = &mut self.mod_detail {
+                            if detail.project_id == project_id {
+                                detail.expanded = groups
+                                    .iter()
+                                    .map(|g| g.game_version == detail.current_mc())
+                                    .collect();
+                                detail.groups = groups;
+                                detail.loading = false;
+                            }
+                        }
+                    }
+                }
+                Event::ModInstalled(result) => {
+                    self.busy = false;
+                    if let Some(detail) = &mut self.mod_detail {
+                        detail.installing = false;
+                        detail.status = match &result {
+                            Ok(msg) => format!("安装成功：{msg}"),
+                            Err(e) => format!("安装失败：{e}"),
+                        };
+                    }
+                    match result {
+                        Ok(msg) => {
+                            self.log(msg.clone());
+                            self.toast(msg);
+                            self.refresh_mods();
+                        }
+                        Err(e) => {
+                            self.log_error(e.clone());
+                            self.toast("模组安装失败，详见日志");
+                        }
+                    }
+                }
+                Event::Icon(key, bytes) => {
+                    self.pending_icons.push((key, bytes));
+                }
+                Event::Mods(rows, compat) => {
+                    self.inst.mods = rows;
+                    self.inst.compat = compat;
+                    // 为本地模组补图标
+                    let root = PathBuf::from(&self.cfg.minecraft_root);
+                    let entries: Vec<(String, PathBuf, String)> = self
+                        .inst
+                        .mods
+                        .iter()
+                        .filter(|m| m.icon.is_none())
+                        .map(|m| (m.file_name.clone(), m.path.clone(), m.project_id.clone()))
+                        .collect();
+                    if !entries.is_empty() {
+                        let tx = self.tx.clone();
+                        std::thread::spawn(move || {
+                            let mut hashes = Vec::new();
+                            let mut by_hash = HashMap::new();
+                            for (_, path, _) in &entries {
+                                if let Some(h) = mods::jar_sha1(path) {
+                                    hashes.push(h.clone());
+                                    by_hash.insert(h, path.clone());
+                                }
+                            }
+                            let projects = modrinth::projects_for_hashes(&hashes);
+                            for (hash, pid) in projects {
+                                if let Some(path) = by_hash.get(&hash) {
+                                    if let Some(bytes) = mods::icon_bytes(&root, path, &pid) {
+                                        crate::app::emit(&tx, Event::Icon(format!("mod:{pid}"), bytes));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+                Event::GameExit(code) => {
+                    self.launching = false;
+                    self.game = None;
+                    if code == 0 {
+                        self.log("游戏进程已退出，退出代码: 0");
+                    } else {
+                        self.log_line(LogLine::new(
+                            format!("游戏进程已退出，退出代码: {code}"),
+                            "@.launcher.ProcessBuilder",
+                            LogLevel::Error,
+                            false,
+                        ));
+                    }
+                }
+                Event::Toast(msg) => self.toast(msg),
+                Event::LoginOk(username, uuid, token, server) => {
+                    self.account_busy = false;
+                    let account = crate::services::config::AccountModel {
+                        username: username.clone(),
+                        uuid: uuid.clone(),
+                        access_token: token,
+                        account_type: "LittleSkin".to_owned(),
+                        yggdrasil_server_url: Some(server),
+                        skin_path: None,
+                    };
+                    self.cfg.accounts.retain(|a| a.uuid != uuid);
+                    self.cfg.accounts.push(account);
+                    self.cfg.selected_account_uuid = Some(uuid);
+                    self.mark_dirty();
+                    self.dialog = Dialog::None;
+                    self.toast(format!("已添加账户 {username}"));
+                }
+                Event::LoginFailed(message) => {
+                    self.account_busy = false;
+                    if let Dialog::Login(form) = &mut self.dialog {
+                        form.busy = false;
+                        form.error = message.clone();
+                    }
+                    self.log_error(format!("外置登录失败：{message}"));
+                }
+                Event::Launched(pid) => {
+                    self.launching = true;
+                    self.page = Page::Home;
+                    self.log_line(LogLine::new(
+                        format!("游戏进程已启动，PID = {pid}"),
+                        "@.launcher.ProcessBuilder",
+                        LogLevel::Info,
+                        false,
+                    ));
+                }
+            }
+        }
+
+        for (key, bytes) in std::mem::take(&mut self.pending_icons) {
+            self.ensure_icon(ctx, &key, &bytes);
+        }
+
+        if self.cfg_dirty && !ctx.input(|i| i.pointer.any_down()) {
+            self.save_cfg();
+        }
+        if repaint {
+            ctx.request_repaint();
+        }
+    }
+
+    // ---------------- 顶栏 ----------------
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let frame = egui::Frame::new()
+            .fill(PAPER)
+            .inner_margin(egui::Margin {
+                left: 24,
+                right: 24,
+                top: 12,
+                bottom: 10,
+            });
+        egui::Panel::top("smcl_topbar")
+            .frame(frame)
+            .exact_size(74.0)
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                paint::top_bar_triangles(ui.painter(), rect.expand2(Vec2::new(24.0, 12.0)));
+                ui.horizontal(|ui| {
+                    if let Some(logo) = &self.logo {
+                        let h = 40.0;
+                        let w = h * (logo.resolution()[0] as f32 / logo.resolution()[1] as f32);
+                        ui.add(egui::Image::new((logo.id(), Vec2::new(w, h))));
+                        ui.add_space(10.0);
+                    } else {
+                        widgets::galley(ui, "SMCL", 22.0, NAVY, true, f32::INFINITY);
+                        ui.add_space(10.0);
+                    }
+                    ui.vertical(|ui| {
+                        ui.add_space(2.0);
+                        widgets::galley(
+                            ui,
+                            "Schale Minecraft Launcher",
+                            11.5,
+                            MUTED_SOFT,
+                            false,
+                            f32::INFINITY,
+                        );
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // 账户入口
+                        let label = format!("{}  ▼", self.selected_account_name());
+                        if widgets::button(ui, Btn::new(&label, BtnKind::Secondary).h(40.0).angle(10.0)) {
+                            self.page = Page::Accounts;
+                        }
+                        ui.add_space(2.0);
+                        widgets::galley(
+                            ui,
+                            &format!("v{}", env!("CARGO_PKG_VERSION")),
+                            11.0,
+                            MUTED_SOFT,
+                            false,
+                            f32::INFINITY,
+                        );
+                    });
+                });
+            });
+    }
+
+    // ---------------- 底部导航 ----------------
+
+    fn bottom_nav(&mut self, ui: &mut egui::Ui) {
+        let frame = egui::Frame::new().fill(Color32::from_white_alpha(235));
+        egui::Panel::bottom("smcl_nav")
+            .frame(frame)
+            .exact_size(76.0)
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                // 顶部青色细线
+                ui.painter().line_segment(
+                    [rect.left_top(), Pos2::new(rect.right(), rect.top())],
+                    Stroke::new(2.0, alpha(CYAN, 0.85)),
+                );
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    let items = [
+                        (Page::Home, widgets::NavIcon::Home),
+                        (Page::Download, widgets::NavIcon::Download),
+                        (Page::Instance, widgets::NavIcon::Instance),
+                        (Page::Settings, widgets::NavIcon::Settings),
+                    ];
+                    let total_w = rect.width() - 250.0;
+                    let each = (total_w / 4.0).clamp(96.0, 170.0);
+                    for (page, icon) in items {
+                        let active = self.page == page;
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(each, 66.0), Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let p = ui.painter();
+                        if resp.hovered() {
+                            p.rect_filled(
+                                r.shrink2(Vec2::new(8.0, 6.0)),
+                                egui::CornerRadius::same(8),
+                                alpha(CYAN, 0.10),
+                            );
+                        }
+                        let icon_rect = Rect::from_center_size(
+                            Pos2::new(r.center().x, r.top() + 24.0),
+                            Vec2::splat(30.0),
+                        );
+                        widgets::nav_icon(p, icon_rect, icon, active);
+                        p.text(
+                            Pos2::new(r.center().x, r.bottom() - 12.0),
+                            Align2::CENTER_CENTER,
+                            page.title(),
+                            font(if active { 13.5 } else { 12.5 }),
+                            if active { NAVY } else { MUTED },
+                        );
+                        if active {
+                            let y = r.bottom() - 3.0;
+                            p.line_segment(
+                                [
+                                    Pos2::new(r.center().x - 18.0, y),
+                                    Pos2::new(r.center().x + 18.0, y),
+                                ],
+                                Stroke::new(3.5, YELLOW_LINE),
+                            );
+                        }
+                        if resp.clicked() {
+                            self.page = page;
+                            if page == Page::Instance {
+                                self.ensure_instance_loaded();
+                            }
+                            if page == Page::Download && self.dl_tab == DlTab::Mods {
+                                if self.browser.hits.is_empty() {
+                                    crate::pages::download::search_mods(self, true);
+                                }
+                            }
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(20.0);
+                        let r = ui.allocate_exact_size(Vec2::new(78.0, 18.0), Sense::hover()).0;
+                        paint::motif_quartet(ui.painter(), r);
+                        ui.add_space(8.0);
+                        let time = chrono::Local::now().format("%H:%M").to_string();
+                        widgets::galley(ui, &time, 11.5, MUTED_SOFT, false, f32::INFINITY);
+                    });
+                });
+            });
+    }
+
+    // ---------------- 主内容 ----------------
+
+    fn central(&mut self, root: &mut egui::Ui) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(Color32::TRANSPARENT))
+            .show(root, |ui| {
+                let rect = ui.max_rect();
+                let time = ui.ctx().input(|i| i.time);
+                paint::background(ui.painter(), rect, time, self.cfg.reduce_motion);
+
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(22.0, 14.0))), |ui| {
+                    match self.page {
+                        Page::Home => crate::pages::home::ui(self, ui),
+                        Page::Download => crate::pages::download::ui(self, ui),
+                        Page::Instance => crate::pages::instance::ui(self, ui),
+                        Page::Settings => crate::pages::settings::ui(self, ui),
+                        Page::Accounts => crate::pages::accounts::ui(self, ui),
+                    }
+                });
+            });
+    }
+
+    // ---------------- 提示 ----------------
+
+    fn show_toast(&mut self, ctx: &egui::Context) {
+        let Some((text, born)) = self.toast.clone() else {
+            return;
+        };
+        if born == 0.0 {
+            self.toast = Some((text.clone(), ctx.input(|i| i.time)));
+            ctx.request_repaint();
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let age = now - born;
+        if age > 3.2 {
+            self.toast = None;
+            return;
+        }
+        let alpha_f = if age > 2.6 {
+            ((3.2 - age) / 0.6).clamp(0.0, 1.0) as f32
+        } else {
+            1.0
+        };
+        let screen = ctx.content_rect();
+        let galley = ctx.fonts_mut(|f| {
+            f.layout(
+                text.clone(),
+                font(F_SMALL),
+                INK,
+                screen.width() * 0.6,
+            )
+        });
+        let w = galley.size().x + 34.0;
+        let h = galley.size().y + 22.0;
+        let rect = Rect::from_min_size(
+            Pos2::new(screen.center().x - w * 0.5, screen.bottom() - h - 96.0),
+            Vec2::new(w, h),
+        );
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            Id::new("toast"),
+        ));
+        painter.rect(
+            rect,
+            egui::CornerRadius::same(3),
+            alpha(NAVY, alpha_f),
+            Stroke::NONE,
+            egui::StrokeKind::Inside,
+        );
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, Vec2::new(5.0, rect.height())),
+            egui::CornerRadius::ZERO,
+            alpha(CYAN, alpha_f),
+        );
+        painter.galley(
+            rect.min + Vec2::new(17.0, 11.0),
+            galley,
+            alpha(Color32::WHITE, alpha_f),
+        );
+        ctx.request_repaint();
+    }
+}
+
+pub fn load_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<TextureHandle> {
+    load_texture_from_bytes(ctx, name, bytes)
+}
+
+pub fn load_texture_from_bytes(
+    ctx: &egui::Context,
+    name: &str,
+    bytes: &[u8],
+) -> Option<TextureHandle> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    Some(ctx.load_texture(name, color, egui::TextureOptions::LINEAR))
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
+        self.drain_events(ctx);
+        self.top_bar(ui);
+        self.bottom_nav(ui);
+        self.central(ui);
+
+        // 弹窗（在页面之上）
+        crate::pages::dialogs::ui(self, ctx);
+
+        // 点击光效（前景层，不拦截输入）
+        if !self.cfg.reduce_motion {
+            let time = ctx.input(|i| i.time);
+            if paint::tick(ctx, time) {
+                ctx.request_repaint();
+            }
+        }
+
+        self.show_toast(ctx);
+    }
+}
+
+impl App {
+    /// 供页面使用：共享的「安装状态条」
+    pub fn progress_bar(&mut self, ui: &mut egui::Ui) {
+        if self.docker.installing || self.busy {
+            ui.add_space(6.0);
+            widgets::progress(ui, self.docker.progress, 6.0);
+            ui.add_space(4.0);
+            let color = if self.docker.status_error {
+                DANGER_TEXT
+            } else {
+                MUTED
+            };
+            widgets::galley(
+                ui,
+                &self.docker.status,
+                F_CAPTION,
+                color,
+                false,
+                ui.available_width(),
+            );
+        } else if !self.docker.status.is_empty() {
+            ui.add_space(4.0);
+            let color = if self.docker.status_error {
+                DANGER_TEXT
+            } else {
+                MUTED
+            };
+            widgets::galley(
+                ui,
+                &self.docker.status,
+                F_CAPTION,
+                color,
+                false,
+                ui.available_width(),
+            );
+        }
+    }
+}

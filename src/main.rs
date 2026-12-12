@@ -1,0 +1,149 @@
+//! SMCL — Schale Minecraft Launcher（Rust + egui 重写版）
+//!
+//! 单一可执行文件、跨平台（Linux / Windows / macOS），前端按 Blue Archive 风格自绘。
+
+mod app;
+mod pages;
+mod paint;
+mod services;
+mod theme;
+mod widgets;
+
+use eframe::egui;
+
+fn main() -> eframe::Result {
+    // rustls 需要显式安装加密后端（避免引入 aws-lc-rs）
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    // 诊断：`smcl --probe-manifest [source]` 直接拉取版本清单
+    if std::env::args().nth(1).as_deref() == Some("--probe-manifest") {
+        let source = std::env::args()
+            .nth(2)
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0);
+        match services::download::fetch_manifest(source) {
+            Ok(list) => {
+                let releases = list.iter().filter(|v| v.kind == "release").count();
+                println!("OK total={} release={} first={:?}", list.len(), releases, list.first().map(|v| &v.id));
+            }
+            Err(e) => println!("ERR {e}"),
+        }
+        return Ok(());
+    }
+
+    // 诊断：`smcl --install <version> [source]` 命令行安装原版（验证下载管线）
+    if std::env::args().nth(1).as_deref() == Some("--install") {
+        let version = std::env::args().nth(2).unwrap_or_else(|| "1.20.1".to_owned());
+        let source = std::env::args()
+            .nth(3)
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0);
+        let cfg = services::config::load();
+        let root = std::path::PathBuf::from(&cfg.minecraft_root);
+        println!("root = {}", root.display());
+        let manifest = match services::download::fetch_manifest(source) {
+            Ok(m) => m,
+            Err(e) => {
+                println!("ERR manifest: {e}");
+                return Ok(());
+            }
+        };
+        let Some(entry) = manifest.iter().find(|v| v.id == version) else {
+            println!("ERR 版本不存在: {version}");
+            return Ok(());
+        };
+        let progress: services::download::ProgressFn = std::sync::Arc::new(|done, total, text| {
+            if done % 40 == 0 || done == total {
+                println!("[{done}/{total}] {text}");
+            }
+        });
+        let log: services::download::LogFn = std::sync::Arc::new(|message, _level| {
+            println!("[log] {message}");
+        });
+        let dl = services::download::Downloader::new(
+            source,
+            cfg.threads(),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            progress,
+            log,
+        );
+        match services::download::install_version(&root, &version, &entry.url, &dl) {
+            Ok(()) => println!("INSTALL OK {version}"),
+            Err(e) => println!("INSTALL ERR {e}"),
+        }
+        return Ok(());
+    }
+
+    // 诊断：`smcl --probe-launch <instance>` 只构建并打印启动参数，不启动游戏
+    if std::env::args().nth(1).as_deref() == Some("--probe-launch") {
+        let instance = std::env::args().nth(2).unwrap_or_else(|| "1.20.1".to_owned());
+        let cfg = services::config::load();
+        let account = cfg
+            .selected_account()
+            .cloned()
+            .unwrap_or_else(|| services::config::AccountModel::offline("Probe"));
+        let req = services::launch::LaunchRequest {
+            instance_cfg: services::config::load_instance_config(&cfg.minecraft_root, &instance),
+            cfg: cfg.clone(),
+            account,
+            instance,
+            java: cfg
+                .selected_java_path
+                .clone()
+                .unwrap_or_else(|| "java".to_owned()),
+        };
+        let mut lines = Vec::new();
+        match services::launch::build(req, &mut lines) {
+            Ok(plan) => {
+                for l in lines {
+                    println!("[log] {}", l.formatted());
+                }
+                println!("[java] {}", plan.java);
+                println!("[cwd] {}", plan.cwd.display());
+                println!("[main] {}", plan.main_class);
+                println!("[cp] {} entries", plan.classpath_entries);
+                for (i, a) in plan.args.iter().enumerate() {
+                    println!("[{i}] {a}");
+                }
+            }
+            Err(e) => println!("ERR {e}"),
+        }
+        return Ok(());
+    }
+
+    // 诊断：`smcl --probe <url>` 直接请求并打印结果（排查镜像源/网络问题）
+    if let Some(url) = std::env::args().nth(2) {
+        if std::env::args().nth(1).as_deref() == Some("--probe") {
+            match services::http::get_string(&url) {
+                Ok(text) => println!("OK {} bytes\n{}", text.len(), &text[..text.len().min(400)]),
+                Err(e) => println!("ERR {e}"),
+            }
+            return Ok(());
+        }
+    }
+
+    // 允许 SMCL_WINDOW_SIZE=960x640 覆盖初始尺寸（窄窗口验收用）
+    let mut size = [1180.0_f32, 780.0];
+    if let Ok(spec) = std::env::var("SMCL_WINDOW_SIZE") {
+        if let Some((w, h)) = spec.split_once('x') {
+            if let (Ok(w), Ok(h)) = (w.trim().parse::<f32>(), h.trim().parse::<f32>()) {
+                size = [w, h];
+            }
+        }
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size(size)
+            .with_min_inner_size([940.0, 620.0])
+            .with_title("SMCL — Schale Minecraft Launcher")
+            .with_app_id("smcl"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "SMCL",
+        options,
+        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+    )
+}

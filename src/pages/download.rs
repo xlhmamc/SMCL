@@ -1,0 +1,975 @@
+//! 下载页：Minecraft 版本安装（原版/Fabric/Forge）、Modrinth 模组、Java、材质包。
+
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use eframe::egui::{self, Align, Color32, Layout, Rect, ScrollArea, Sense, Ui, Vec2};
+
+use crate::app::{App, DetailState, DlTab, Event};
+use crate::services::config::LauncherConfig;
+use crate::services::download::{self, Downloader};
+use crate::services::{loader, modrinth, mods, system};
+use crate::theme::*;
+use crate::widgets::{self, Btn, BtnKind};
+
+pub fn ui(app: &mut App, ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        let labels = ["Minecraft", "模组", "Java", "材质包"];
+        let mut current = match app.dl_tab {
+            DlTab::Minecraft => 0,
+            DlTab::Mods => 1,
+            DlTab::Java => 2,
+            DlTab::Packs => 3,
+        };
+        if widgets::tabs(ui, &labels, &mut current, 108.0) {
+            app.dl_tab = match current {
+                0 => DlTab::Minecraft,
+                0 => {
+                    if app.docker.mc.is_empty() {
+                        app.load_manifest();
+                    }
+                    DlTab::Minecraft
+                }
+                1 => {
+                    if app.browser.hits.is_empty() {
+                        search_mods(app, true);
+                    }
+                    DlTab::Mods
+                }
+                2 => {
+                    if app.java_list.is_empty() {
+                        app.refresh_java();
+                    }
+                    DlTab::Java
+                }
+                _ => {
+                    app.load_resource_packs();
+                    DlTab::Packs
+                }
+            };
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !app.docker.status.is_empty() {
+                let color = if app.docker.status_error {
+                    DANGER_TEXT
+                } else {
+                    MUTED
+                };
+                widgets::galley(ui, &app.docker.status, F_CAPTION, color, false, 420.0);
+            }
+        });
+    });
+    ui.add_space(10.0);
+
+    match app.dl_tab {
+        DlTab::Minecraft => minecraft(app, ui),
+        DlTab::Mods => mod_browser(app, ui),
+        DlTab::Java => java_tab(app, ui),
+        DlTab::Packs => packs_tab(app, ui),
+    }
+}
+
+// ---------------------------------------------------------------- Minecraft
+
+fn minecraft(app: &mut App, ui: &mut Ui) {
+    let cols = widgets::columns_rects(ui, 372.0, 18.0);
+    if cols.stacked {
+        widgets::column(ui, cols.full, |ui| {
+            version_list(app, ui);
+            ui.add_space(10.0);
+            install_config(app, ui);
+        });
+    } else {
+        widgets::column(ui, cols.left, |ui| version_list(app, ui));
+        widgets::column(ui, cols.right, |ui| install_config(app, ui));
+        ui.allocate_rect(cols.full, Sense::hover());
+    }
+}
+
+fn version_list(app: &mut App, ui: &mut Ui) {
+    widgets::panel(ui, |ui| {
+        ui.horizontal(|ui| {
+            widgets::galley(ui, "Minecraft 正式版", F_HEAD, NAVY, true, f32::INFINITY);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::button(ui, Btn::new("刷新", BtnKind::Ghost).h(30.0).small()) {
+                    app.docker.mc.clear();
+                    app.load_manifest();
+                }
+            });
+        });
+        ui.add_space(6.0);
+        let mut filter = app.docker.mc_filter.clone();
+        let resp = widgets::field(ui, "", &mut filter, "搜索版本号，例如 1.20.1");
+        if resp.changed() {
+            app.docker.mc_filter = filter.clone();
+        }
+        ui.add_space(6.0);
+
+        let needle = app.docker.mc_filter.trim().to_lowercase();
+        let items: Vec<(String, String)> = app
+            .docker
+            .mc
+            .iter()
+            .filter(|v| needle.is_empty() || v.id.to_lowercase().contains(&needle))
+            .take(400)
+            .map(|v| (v.id.clone(), v.release_time.clone()))
+            .collect();
+
+        if items.is_empty() {
+            ui.add_space(8.0);
+            widgets::note(ui, "版本清单尚未就绪，或没有匹配的版本。可点击「刷新」重新获取。");
+            return;
+        }
+
+        let list_h = (ui.available_height() - 40.0).max(260.0);
+        ScrollArea::vertical()
+            .id_salt("mc_version_list")
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for (id, time) in items {
+                    let selected = app.docker.mc_selected.as_deref() == Some(id.as_str());
+                    let (resp, _) = widgets::list_row(ui, 44.0, selected, |ui| {
+                        widgets::galley(ui, &id, 15.0, NAVY, true, 150.0);
+                        ui.add_space(8.0);
+                        widgets::galley(ui, &short_date(&time), F_CAPTION, MUTED_SOFT, false, 80.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if selected {
+                                widgets::badge(ui, "已选中", CYAN, NAVY);
+                            }
+                        });
+                    });
+                    if resp.clicked() {
+                        app.docker.mc_selected = Some(id);
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+    });
+}
+
+fn short_date(time: &str) -> String {
+    time.split('T').next().unwrap_or(time).to_owned()
+}
+
+fn install_config(app: &mut App, ui: &mut Ui) {
+    widgets::panel(ui, |ui| {
+        widgets::section_title(ui, "安装配置");
+        ui.add_space(10.0);
+        match &app.docker.mc_selected {
+            Some(id) => {
+                widgets::galley(
+                    ui,
+                    &format!("目标版本：{id}"),
+                    F_SMALL,
+                    INK,
+                    true,
+                    ui.available_width(),
+                );
+            }
+            None => {
+                widgets::note(ui, "在左侧选择要安装的 Minecraft 版本。");
+                return;
+            }
+        }
+        ui.add_space(10.0);
+
+        // 加载器选择卡（带说明的模式选择）
+        widgets::galley(ui, "模组加载器", F_CAPTION, MUTED_SOFT, false, f32::INFINITY);
+        ui.add_space(4.0);
+        let loaders = [
+            ("原版", "无修改的官方客户端"),
+            ("Fabric", "轻量、更新快的现代加载器"),
+            ("Forge", "传统大型模组生态"),
+        ];
+        for (i, (name, desc)) in loaders.iter().enumerate() {
+            let selected = app.docker.loader == i;
+            let (resp, _) = widgets::list_row(ui, 52.0, selected, |ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        widgets::galley(ui, name, F_BODY, if selected { NAVY } else { INK }, true, 120.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if selected {
+                                widgets::badge(ui, "当前", CYAN, NAVY);
+                            }
+                        });
+                    });
+                    widgets::galley(ui, desc, F_CAPTION, MUTED_SOFT, false, 240.0);
+                });
+            });
+            if resp.clicked() && app.docker.loader != i {
+                app.docker.loader = i;
+                app.docker.loader_versions.clear();
+                app.docker.loader_selected = None;
+                if i > 0 {
+                    if let Some(id) = app.docker.mc_selected.clone() {
+                        fetch_loader_versions(app, i, &id);
+                    }
+                }
+            }
+            ui.add_space(5.0);
+        }
+
+        if app.docker.loader > 0 {
+            ui.add_space(6.0);
+            widgets::galley(
+                ui,
+                "加载器版本",
+                F_CAPTION,
+                MUTED_SOFT,
+                false,
+                f32::INFINITY,
+            );
+            let versions = app.docker.loader_versions.clone();
+            if versions.is_empty() {
+                widgets::galley(
+                    ui,
+                    "正在获取可用版本...",
+                    F_CAPTION,
+                    MUTED_SOFT,
+                    false,
+                    f32::INFINITY,
+                );
+            } else {
+                let mut current = app
+                    .docker
+                    .loader_selected
+                    .clone()
+                    .unwrap_or_else(|| versions[0].clone());
+                if widgets::combo(
+                    ui,
+                    "loader_version",
+                    &mut current,
+                    &versions,
+                    |v| v.clone(),
+                    ui.available_width(),
+                ) {
+                    app.docker.loader_selected = Some(current.clone());
+                }
+            }
+            if app.docker.loader == 1 {
+                let mut api = app.docker.fabric_api;
+                if widgets::checkbox(ui, &mut api, "自动安装 Fabric API 前置") {
+                    app.docker.fabric_api = api;
+                }
+            }
+        }
+
+        ui.add_space(10.0);
+        widgets::field(
+            ui,
+            "实例名称（可选）",
+            &mut app.docker.custom_name,
+            "留空使用默认名称",
+        );
+        widgets::hint_wrapped(
+            ui,
+            "名称不能与基础版本相同；Fabric/Forge 实例会以此名称创建独立目录。",
+        );
+
+        ui.add_space(12.0);
+        let can_install = !app.docker.installing
+            && app.docker.mc_selected.is_some()
+            && (app.docker.loader == 0 || app.docker.loader_selected.is_some());
+        if widgets::button(
+            ui,
+            Btn::new(
+                if app.docker.installing {
+                    "安装中..."
+                } else {
+                    "开始安装"
+                },
+                BtnKind::Accent,
+            )
+            .h(50.0)
+            .w(ui.available_width())
+            .angle(10.0)
+            .large()
+            .enabled(can_install),
+        ) {
+            start_install(app);
+        }
+        app.progress_bar(ui);
+    });
+}
+
+fn fetch_loader_versions(app: &mut App, loader_index: usize, mc: &str) {
+    let mc = mc.to_owned();
+    let tx = app.tx.clone();
+    app.docker.status = "正在获取加载器版本...".to_owned();
+    app.docker.status_error = false;
+    std::thread::spawn(move || {
+        if loader_index == 1 {
+            match download::fetch_fabric_loader_versions(&mc) {
+                Ok(list) => {
+                    crate::app::emit(&tx, Event::LoaderVersions(list, Vec::new()));
+                }
+                Err(e) => {
+                    crate::app::emit(&tx, Event::Log(crate::services::log::LogLine::error(format!(
+                        "获取 Fabric 版本失败：{e}"
+                    ))));
+                    crate::app::emit(&tx, Event::LoaderVersions(Vec::new(), Vec::new()));
+                }
+            }
+        } else {
+            match download::fetch_forge_loader_versions(&mc) {
+                Ok(list) => {
+                    let versions = list.iter().map(|l| l.version.clone()).collect();
+                    let builds = list.iter().map(|l| l.build).collect();
+                    crate::app::emit(&tx, Event::LoaderVersions(versions, builds));
+                }
+                Err(e) => {
+                    crate::app::emit(&tx, Event::Log(crate::services::log::LogLine::error(format!(
+                        "获取 Forge 版本失败：{e}"
+                    ))));
+                    crate::app::emit(&tx, Event::LoaderVersions(Vec::new(), Vec::new()));
+                }
+            }
+        }
+    });
+}
+
+fn start_install(app: &mut App) {
+    let Some(mc_id) = app.docker.mc_selected.clone() else {
+        return;
+    };
+    let Some(entry) = app.docker.mc.iter().find(|v| v.id == mc_id).cloned() else {
+        return;
+    };
+    let loader_index = app.docker.loader;
+    let loader_version = app.docker.loader_selected.clone();
+    if loader_index > 0 && loader_version.is_none() {
+        app.docker.status = "请选择加载器版本".to_owned();
+        app.docker.status_error = true;
+        return;
+    }
+    let custom_name = app.docker.custom_name.trim().to_owned();
+    let cfg = app.cfg.clone();
+    let java = cfg
+        .selected_java_path
+        .clone()
+        .unwrap_or_else(|| "java".to_owned());
+    let fabric_api = app.docker.fabric_api;
+    let build = app
+        .docker
+        .loader_selected
+        .as_ref()
+        .and_then(|v| {
+            app.docker
+                .loader_versions
+                .iter()
+                .position(|x| x == v)
+                .and_then(|i| app.docker.loader_builds.get(i).copied())
+        });
+    let tx = app.tx.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    app.docker.installing = true;
+    app.docker.progress = 0.0;
+    app.docker.status = "准备安装...".to_owned();
+    app.docker.status_error = false;
+    app.busy = true;
+
+    let progress: download::ProgressFn = {
+        let tx = tx.clone();
+        Arc::new(move |done, total, text: &str| {
+            crate::app::emit(&tx, Event::Progress(done, total, text.to_owned()));
+        })
+    };
+    let log: download::LogFn = {
+        let tx = tx.clone();
+        Arc::new(move |message: &str, level| {
+            crate::app::emit(&tx, Event::Log(crate::services::log::LogLine::new(
+                message.to_owned(),
+                "@.launcher.install",
+                level,
+                false,
+            )));
+        })
+    };
+
+    std::thread::spawn(move || {
+        let root = std::path::PathBuf::from(&cfg.minecraft_root);
+        let versions_root = root.join("versions");
+        let dl = Downloader::new(
+            cfg.download_source_index,
+            cfg.threads(),
+            cancel,
+            progress.clone(),
+            log.clone(),
+        );
+        let mut installed_name: Option<String> = None;
+        let result = (|| -> Result<String, String> {
+            let loader_kind = match loader_index {
+                1 => system::LoaderKind::Fabric,
+                2 => system::LoaderKind::Forge,
+                _ => system::LoaderKind::Vanilla,
+            };
+            let default_name = if loader_index == 1 {
+                format!(
+                    "fabric-loader-{}-{mc_id}",
+                    loader_version.clone().unwrap_or_default()
+                )
+            } else {
+                mc_id.clone()
+            };
+            // 名称预校验（Forge 的最终名称由安装器决定）
+            let resolved = system::resolve_instance_name(
+                &custom_name,
+                &default_name,
+                &mc_id,
+                &versions_root,
+                loader_kind,
+            )?;
+
+            download::install_version(&root, &mc_id, &entry.url, &dl)?;
+
+            match loader_index {
+                1 => {
+                    let lv = loader_version.clone().unwrap_or_default();
+                    installed_name = Some(resolved.clone());
+                    loader::install_fabric(&root, &mc_id, &lv, &resolved, &dl)?;
+                    let mut note = String::new();
+                    if fabric_api {
+                        let mods_dir = if cfg.isolated() {
+                            versions_root.join(&resolved).join("mods")
+                        } else {
+                            root.join("mods")
+                        };
+                        match mods::ensure_fabric_api(&mc_id, &lv, &mods_dir, &dl) {
+                            Ok(m) => {
+                                note = format!("（Fabric API {} 已就绪）", m.version_number);
+                            }
+                            Err(e) => {
+                                note = format!("（警告：Fabric API 自动安装失败：{e}）");
+                            }
+                        }
+                    }
+                    Ok(format!("实例 {resolved} 安装完成{note}"))
+                }
+                2 => {
+                    let lv = loader_version.clone().unwrap_or_default();
+                    let res = loader::install_forge(
+                        &root,
+                        &mc_id,
+                        &lv,
+                        build,
+                        cfg.download_source_index,
+                        &java,
+                        if custom_name.is_empty() {
+                            None
+                        } else {
+                            Some(resolved.as_str())
+                        },
+                        &dl,
+                    )?;
+                    installed_name = Some(res.version_name.clone());
+                    if res.verified {
+                        Ok(format!("实例 {} 安装完成（校验通过）", res.version_name))
+                    } else {
+                        Ok(format!(
+                            "实例 {} 安装完成（校验警告：{}）",
+                            res.version_name, res.summary
+                        ))
+                    }
+                }
+                _ => {
+                    installed_name = Some(resolved.clone());
+                    if resolved != mc_id {
+                        system::create_vanilla_alias(&versions_root, &mc_id, &resolved)?;
+                        Ok(format!("实例 {resolved} 安装完成（复用原版文件）"))
+                    } else {
+                        Ok(format!("原版 {mc_id} 安装完成"))
+                    }
+                }
+            }
+        })();
+        crate::app::emit(&tx, Event::Install(installed_name, result));
+    });
+}
+
+// ---------------------------------------------------------------- 模组
+
+fn mod_browser(app: &mut App, ui: &mut Ui) {
+    let instances = app.versions.clone();
+    let current = app
+        .selected_version
+        .clone()
+        .unwrap_or_default();
+    widgets::panel(ui, |ui| {
+        let full = ui.available_width();
+        ui.horizontal(|ui| {
+            widgets::galley(ui, "目标实例", F_CAPTION, MUTED_SOFT, false, 60.0);
+            let mut sel = current.clone();
+            if widgets::combo(ui, "mods_instance", &mut sel, &instances, |v| v.clone(), 210.0) {
+                if Some(&sel) != app.selected_version.as_ref() {
+                    app.select_version(Some(sel.clone()));
+                }
+            }
+            ui.add_space(8.0);
+            let mut query = app.browser.query.clone();
+            let search_w = (full - 210.0 - 60.0 - 84.0 - 84.0 - 60.0).max(160.0);
+            let resp = widgets::field_sized(ui, "", &mut query, "搜索模组（支持中英文）", search_w);
+            if resp.changed() {
+                app.browser.query = query;
+            }
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                search_mods(app, true);
+            }
+            if widgets::button(ui, Btn::new("搜索", BtnKind::Primary).h(36.0).w(78.0)) {
+                search_mods(app, true);
+            }
+            if widgets::button(ui, Btn::new("推荐", BtnKind::Secondary).h(36.0).w(78.0)) {
+                app.browser.query.clear();
+                search_mods(app, true);
+            }
+        });
+    });
+    ui.add_space(10.0);
+
+    let base = app
+        .selected_version
+        .as_ref()
+        .and_then(|v| system::base_version_of(&app.cfg.minecraft_root, v));
+    let loader = app
+        .selected_version
+        .as_deref()
+        .map(loader_of)
+        .unwrap_or("vanilla");
+
+    if loader == "vanilla" {
+        widgets::note(
+            ui,
+            "当前实例未安装 Fabric/Forge，无法加载模组。请先在 Minecraft 页安装带加载器的实例。",
+        );
+        ui.add_space(8.0);
+    }
+
+    widgets::panel(ui, |ui| {
+        let pages = app.browser.pages;
+        let page = app.browser.page;
+        widgets::panel_header(ui, "Modrinth 结果", |ui| {
+            let next_ok = page < pages && !app.browser.loading;
+            if widgets::button(
+                ui,
+                Btn::new("下一页", BtnKind::Secondary)
+                    .h(30.0)
+                    .w(80.0)
+                    .small()
+                    .enabled(next_ok),
+            ) {
+                search_mods_page(app, page + 1);
+            }
+            widgets::galley(
+                ui,
+                &format!("{page}/{pages}"),
+                F_CAPTION,
+                MUTED,
+                false,
+                52.0,
+            );
+            if widgets::button(
+                ui,
+                Btn::new("上一页", BtnKind::Secondary)
+                    .h(30.0)
+                    .w(80.0)
+                    .small()
+                    .enabled(page > 1 && !app.browser.loading),
+            ) {
+                search_mods_page(app, page - 1);
+            }
+        });
+        ui.add_space(6.0);
+        if !app.browser.status.is_empty() {
+            widgets::galley(
+                ui,
+                &app.browser.status,
+                F_CAPTION,
+                MUTED,
+                false,
+                ui.available_width(),
+            );
+        }
+        ui.add_space(6.0);
+
+        ScrollArea::vertical()
+            .id_salt("mod_results")
+            .max_height(400.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let hits: Vec<(String, String, String, String, i64, Option<String>)> = app
+                    .browser
+                    .hits
+                    .iter()
+                    .map(|h| {
+                        (
+                            h.hit.project_id.clone(),
+                            h.hit.title.clone(),
+                            h.hit.description.clone(),
+                            h.hit.author.clone(),
+                            h.hit.downloads,
+                            h.icon.clone(),
+                        )
+                    })
+                    .collect();
+                for (pid, title, desc, author, downloads, icon) in hits {
+                    let row_w = ui.available_width();
+                    let (resp, _) = widgets::list_row(ui, 74.0, false, |ui| {
+                        // 图标
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
+                        ui.painter().rect(
+                            r,
+                            egui::CornerRadius::same(6),
+                            Color32::from_rgb(0xe6, 0xf0, 0xf7),
+                            egui::Stroke::NONE,
+                            egui::StrokeKind::Inside,
+                        );
+                        if let Some(tex) = app.texture(&pid) {
+                            ui.painter().image(
+                                tex.id(),
+                                r.shrink(2.0),
+                                Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+                        let _ = icon;
+                        ui.add_space(12.0);
+                        let text_w = (row_w - 46.0 - 12.0 - 130.0).max(140.0);
+                        widgets::block(ui, text_w, 56.0, |ui| {
+                            widgets::galley(ui, &title, F_BODY, NAVY, true, text_w);
+                            widgets::galley(ui, &desc, F_CAPTION, MUTED, false, text_w);
+                            widgets::galley(
+                                ui,
+                                &format!("作者 {author}　·　下载 {}", human_count(downloads)),
+                                F_CAPTION,
+                                MUTED_SOFT,
+                                false,
+                                text_w,
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::button(ui, Btn::new("查看 →", BtnKind::Secondary).h(32.0).small())
+                            {
+                                open_detail(app, &pid);
+                            }
+                        });
+                    });
+                    if resp.clicked() {
+                        open_detail(app, &pid);
+                    }
+                    ui.add_space(4.0);
+                }
+                if app.browser.hits.is_empty() && !app.browser.loading {
+                    widgets::galley(
+                        ui,
+                        "没有结果。可点击「推荐」浏览该实例可用的热门模组。",
+                        F_SMALL,
+                        MUTED_SOFT,
+                        false,
+                        400.0,
+                    );
+                }
+            });
+    });
+    let _ = base;
+}
+
+fn human_count(n: i64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn loader_of(instance: &str) -> &'static str {
+    let lower = instance.to_lowercase();
+    if lower.contains("forge") {
+        "forge"
+    } else if lower.contains("fabric") {
+        "fabric"
+    } else if lower.contains("quilt") {
+        "quilt"
+    } else {
+        "vanilla"
+    }
+}
+
+pub fn search_mods(app: &mut App, reset: bool) {
+    if reset {
+        app.browser.page = 1;
+    }
+    search_mods_page(app, app.browser.page);
+}
+
+fn search_mods_page(app: &mut App, page: i32) {
+    if app.browser.loading {
+        return;
+    }
+    let Some(instance) = app.selected_version.clone() else {
+        app.browser.status = "请先选择一个游戏实例".to_owned();
+        return;
+    };
+    let loader = loader_of(&instance);
+    if loader == "vanilla" {
+        app.browser.status = "当前实例是原版，无法加载模组".to_owned();
+        app.browser.hits.clear();
+        return;
+    }
+    let mc = system::base_version_of(&app.cfg.minecraft_root, &instance)
+        .unwrap_or_else(|| instance.clone());
+    let query = app.browser.query.clone();
+    let offset = (page - 1) * 20;
+    app.browser.loading = true;
+    app.browser.page = page;
+    app.browser.status = format!("正在获取第 {page} 页...");
+    let tx = app.tx.clone();
+    std::thread::spawn(move || {
+        let result = modrinth::search(&query, &mc, loader, offset, 20)
+            .map(|p| (p.hits, p.total));
+        crate::app::emit(&tx, Event::Search(result));
+    });
+}
+
+/// 打开模组详情（详情弹窗状态由 `app.mod_detail` 持有）。
+pub fn open_detail_by_id(
+    app: &mut App,
+    project_id: &str,
+    title: &str,
+    description: &str,
+    icon: Option<String>,
+) {
+    let mc = app
+        .selected_version
+        .as_ref()
+        .and_then(|v| system::base_version_of(&app.cfg.minecraft_root, v))
+        .unwrap_or_default();
+    app.mod_detail = Some(DetailState {
+        project_id: project_id.to_owned(),
+        mc: mc.clone(),
+        title: title.to_owned(),
+        description: description.to_owned(),
+        icon,
+        groups: Vec::new(),
+        expanded: Vec::new(),
+        selected: None,
+        loading: true,
+        installing: false,
+        status: String::new(),
+    });
+
+    let pid = project_id.to_owned();
+    let tx = app.tx.clone();
+    std::thread::spawn(move || {
+        let groups = modrinth::grouped_versions(&pid, &mc);
+        crate::app::emit(&tx, Event::ModGroups(pid, groups));
+    });
+}
+
+fn open_detail(app: &mut App, project_id: &str) {
+    let Some(hit) = app
+        .browser
+        .hits
+        .iter()
+        .find(|h| h.hit.project_id == project_id)
+    else {
+        return;
+    };
+    let title = hit.hit.title.clone();
+    let description = hit.hit.description.clone();
+    let icon = hit.icon.clone();
+    open_detail_by_id(app, project_id, &title, &description, icon);
+}
+
+/// 模组详情里的安装动作
+pub fn install_selected_mod(app: &mut App) {
+    let (version, mc) = {
+        let Some(detail) = &mut app.mod_detail else {
+            return;
+        };
+        let Some(version) = detail.selected.clone() else {
+            detail.status = "请选择一个版本".to_owned();
+            return;
+        };
+        detail.installing = true;
+        detail.status = "正在下载并解析依赖...".to_owned();
+        (version, detail.mc.clone())
+    };
+    let Some(instance) = app.selected_version.clone() else {
+        return;
+    };
+    let loader = loader_of(&instance);
+    let mods_dir = app.cfg.mods_dir(&instance);
+    let cfg: LauncherConfig = app.cfg.clone();
+    let tx = app.tx.clone();
+    app.busy = true;
+
+    let progress: download::ProgressFn = {
+        let tx = tx.clone();
+        Arc::new(move |done, total, text: &str| {
+            crate::app::emit(&tx, Event::Progress(done, total, text.to_owned()));
+        })
+    };
+    let log: download::LogFn = {
+        let tx = tx.clone();
+        Arc::new(move |message: &str, level| {
+            crate::app::emit(&tx, Event::Log(crate::services::log::LogLine::new(
+                message.to_owned(),
+                "@.launcher.mods",
+                level,
+                false,
+            )));
+        })
+    };
+
+    std::thread::spawn(move || {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let dl = Downloader::new(
+            cfg.download_source_index,
+            cfg.threads(),
+            cancel,
+            progress,
+            log,
+        );
+        let result = (|| -> Result<String, String> {
+            let _ = std::fs::create_dir_all(&mods_dir);
+            // 本地已安装项目，避免重复下载前置
+            let mut hashes = Vec::new();
+            for entry in mods::list(&mods_dir) {
+                if let Some(h) = mods::jar_sha1(&entry.path) {
+                    hashes.push(h);
+                }
+            }
+            let installed = modrinth::local_project_ids(&mods_dir, &hashes);
+            let mut downloaded = std::collections::HashSet::new();
+            let count = mods::install_with_dependencies(
+                &version,
+                &mods_dir,
+                &mc,
+                loader,
+                &dl,
+                &installed,
+                &mut downloaded,
+            )?;
+            Ok(format!("{} ({})：写入 {count} 个文件", version.name, version.version_number))
+        })();
+        crate::app::emit(&tx, Event::ModInstalled(result));
+    });
+}
+
+// ---------------------------------------------------------------- Java
+
+fn java_tab(app: &mut App, ui: &mut Ui) {
+    widgets::panel(ui, |ui| {
+        ui.horizontal(|ui| {
+            widgets::galley(ui, "本地 Java 运行时", F_HEAD, NAVY, true, f32::INFINITY);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::button(ui, Btn::new("重新扫描", BtnKind::Secondary).h(32.0).small()) {
+                    app.refresh_java();
+                }
+            });
+        });
+        widgets::hint_wrapped(
+            ui,
+            "启动器会扫描 PATH、JAVA_HOME、常见 JDK 目录与各启动器自带的 runtime，仅使用本机已安装的运行时。",
+        );
+        ui.add_space(8.0);
+        let javas = app.java_list.clone();
+        if javas.is_empty() {
+            widgets::note(ui, "未检测到 Java。请安装 JDK（8/17/21）后重新扫描。");
+            return;
+        }
+        ScrollArea::vertical()
+            .id_salt("java_list")
+            .max_height(430.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for j in javas {
+                    let selected = app
+                        .cfg
+                        .selected_java_path
+                        .as_ref()
+                        .map(|p| p == &j.path)
+                        .unwrap_or(false);
+                    let (resp, _) = widgets::list_row(ui, 58.0, selected, |ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                widgets::galley(ui, &format!("Java {}", j.version), F_BODY, NAVY, true, 200.0);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if selected {
+                                        widgets::badge(ui, "当前使用", CYAN, NAVY);
+                                    }
+                                });
+                            });
+                            widgets::galley(ui, &j.path, F_CAPTION, MUTED, false, 520.0);
+                        });
+                    });
+                    if resp.clicked() {
+                        app.cfg.selected_java_path = Some(j.path.clone());
+                        app.java_input = j.path.clone();
+                        app.mark_dirty();
+                        app.toast(format!("已选择 Java {}", j.version));
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+    });
+}
+
+// ---------------------------------------------------------------- 材质包
+
+fn packs_tab(app: &mut App, ui: &mut Ui) {
+    let instance = app.inst.name.clone();
+    let dir = app.cfg.game_dir(&instance).join("resourcepacks");
+    widgets::panel(ui, |ui| {
+        ui.horizontal(|ui| {
+            widgets::galley(ui, "材质包", F_HEAD, NAVY, true, f32::INFINITY);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::button(ui, Btn::new("打开文件夹", BtnKind::Secondary).h(32.0).small()) {
+                    system::open_path(&dir);
+                }
+                if widgets::button(ui, Btn::new("刷新", BtnKind::Ghost).h(32.0).small()) {
+                    app.load_resource_packs();
+                }
+            });
+        });
+        widgets::hint_wrapped(
+            ui,
+            "列出当前实例 resourcepacks 目录内的材质包。启用/排序仍由游戏内「选项 → 资源包」控制。",
+        );
+        ui.add_space(8.0);
+        let items = app.packs.items.clone();
+        if items.is_empty() {
+            widgets::note(ui, "该实例还没有材质包。把 zip 放进 resourcepacks 目录后点击刷新。");
+            return;
+        }
+        ScrollArea::vertical()
+            .id_salt("packs")
+            .max_height(400.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for (name, size) in items {
+                    let (_, _) = widgets::list_row(ui, 44.0, false, |ui| {
+                        widgets::galley(ui, &name, F_BODY, INK, false, 420.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            widgets::galley(
+                                ui,
+                                &format!("{:.1} MB", size as f64 / 1_048_576.0),
+                                F_CAPTION,
+                                MUTED_SOFT,
+                                false,
+                                f32::INFINITY,
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+    });
+}

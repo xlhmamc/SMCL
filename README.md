@@ -1,0 +1,216 @@
+# SMCL — Schale Minecraft Launcher
+
+> 用 **Rust + egui** 重写并重新设计前端（Blue Archive 风格）的 Minecraft 启动器。
+> 单一可执行文件、跨平台、无运行时依赖，release 体积约 **8.3 MB**。
+
+原项目是基于 .NET 10 + Avalonia 的框架依赖部署版本（需要用户自备 .NET 运行时）。
+本次重写保留全部业务语义（配置格式、实例目录约定、下载/安装/启动流程、Modrinth 交互），
+把 UI 层换成自绘的中英混排界面，并按 `ba-frontend-style` 技能统一了配色、按钮、卡片、
+设置外壳与弹窗结构。
+
+> 正版（Microsoft OAuth）登录按需求**未接入**；离线账户与外置登录（LittleSkin / Yggdrasil）
+> 可用。启动器本身不附带游戏，Minecraft 需要用户自行安装或通过「下载」页安装。
+
+---
+
+## 界面预览
+
+| 主页 | 设置 |
+| --- | --- |
+| ![主页](docs/screenshots/home.png) | ![设置](docs/screenshots/settings.png) |
+
+| 下载 | 实例模组 |
+| --- | --- |
+| ![下载](docs/screenshots/download.png) | ![实例模组](docs/screenshots/instance-mods.png) |
+
+| 模组详情弹窗 | 外置登录弹窗 |
+| --- | --- |
+| ![模组详情](docs/screenshots/mod-detail.png) | ![登录](docs/screenshots/login.png) |
+
+## 为什么选 Rust + egui
+
+| 目标 | 做法 |
+| --- | --- |
+| 打包体积小 | 静态链接单文件，无 JIT/运行时/WebView；release `opt-level="z" + LTO + strip + panic=abort` |
+| 跨平台 | Windows / Linux / macOS 同一套代码；Linux 同时支持 Wayland 与 X11 |
+| 界面可控 | 所有 BA 元素（斜切按钮、卡片青边、弹窗标题带、几何呼吸背景）由自绘几何完成，不依赖图片素材 |
+| 体积约束下的中文显示 | 内嵌 1.3 MB 的 TrueType 中文子集 + 运行时优先使用系统 TrueType 中文字体 |
+
+依赖刻意保持精简：`eframe/egui`（绘制）、`ureq + rustls`（HTTP，阻塞式，无线程池框架）、
+`serde_json`（JSON）、`zip`（natives/模组内 `fabric.mod.json`）、`sha1`/`md5`（校验与离线 UUID）、
+`image`（仅 PNG 图标解码）、`chrono`（本地时间）。
+
+---
+
+## 构建与运行
+
+```bash
+# 需要 Rust 1.85+（开发使用 1.96.1）
+cargo build --release
+./target/release/smcl
+```
+
+产物：
+
+| 平台 | 文件 |
+| --- | --- |
+| Linux | `target/release/smcl`（约 8.3 MB，glibc 动态链接；无 .NET/Qt/WebKit 依赖） |
+| Windows | `target/release/smcl.exe` |
+| macOS | `target/release/smcl` |
+
+运行期依赖只有：系统图形栈（OpenGL 3.0+ 或 GLES）、一个 Java 运行时（启动游戏用，可在设置里指定）。
+
+### 目录约定（与原版一致）
+
+| 路径 | 说明 |
+| --- | --- |
+| `<启动器目录>/config.json` | 全局配置，字段名与原版 PascalCase 完全一致，可直接沿用旧配置 |
+| `<启动器目录>/smcl-latest.log` | 主日志（滚动覆盖） |
+| `<启动器目录>/logs/forge-install.log` | Forge 安装 / 下载诊断日志（超过 5 MB 轮转） |
+| `<游戏根>/versions/<实例>/` | 实例目录；`instance_settings.json` 保存该实例的独立内存/JVM/游戏参数 |
+| `<游戏根>/cache/mod_icons/` | 模组图标缓存（按 jar 的 SHA1） |
+
+---
+
+## 功能对照
+
+| 能力 | 状态 | 说明 |
+| --- | --- | --- |
+| 离线账户（含标准 v3 离线 UUID） | ✅ | `MD5("OfflinePlayer:"+name)` 后强制 v3 位，与服务端离线验证一致 |
+| 外置登录（LittleSkin / Yggdrasil） | ✅ | 新增密码掩码输入与错误提示；令牌仅用于本次会话配置 |
+| 正版（Microsoft）登录 | ⛔ | 按要求本期不做；界面保留禁用按钮并注明「暂未支持」 |
+| 更换皮肤 / 上传皮肤 | ⛔ | 原版也只是占位按钮，本期未接入 |
+| 版本扫描（含隐藏继承原版） | ✅ | 识别 `inheritsFrom`，默认隐藏被加载器依赖的原版目录 |
+| Java 自动发现 | ✅ | PATH、JAVA_HOME/JDK_HOME、各启动器 runtime、常见 JDK 目录；显示版本与路径 |
+| 原版安装 | ✅ | 版本 JSON → 客户端 Jar → 依赖库 → natives 分类包 → 资源索引与 objects，全部 SHA1 校验 |
+| Fabric 安装 | ✅ | profile JSON 改写 id、按 Maven 路径下载依赖库 |
+| Fabric API 自动安装 | ✅ | 读取 jar 内 `fabric.mod.json`（含 `META-INF/jars/*.jar` 嵌套子模块）判断 `fabricloader` 约束，从新到旧挑兼容版本 |
+| Forge 安装 | ✅ | 下载安装器（BMCLAPI/official 互备、PK 魔数校验）→ 补 `launcher_profiles.json` → 静默 `--installClient` → 检测/重命名实例 → 安装后校验 |
+| NeoForge / Quilt 安装 | ⛔ | 原版同样未支持；版本解析层已能读取它们的实例（可手动放入） |
+| 实例重命名 / 原版别名实例 | ✅ | 目录 + JSON + 内部 id 同步改名；别名实例复用原版文件，不复制 Jar |
+| 模组管理（启用/禁用/删除/图标） | ✅ | 通过 `.jar` ↔ `.jar.disabled` 切换；图标按 SHA1 从 Modrinth 反查并缓存 |
+| Modrinth 搜索 / 分页 / 版本分组 / 依赖递归安装 | ✅ | 已装项目通过 `version_files` 批量识别，避免重复下载前置 |
+| 控制台日志（着色、精简模式、落盘） | ✅ | 浅色日志面板 + 语义色文字；精简模式只显示游戏输出 |
+| 版本隔离 / 内存 / JVM 参数 / 游戏参数 | ✅ | 全局与实例两级，实例设置可覆盖全局 |
+| 启动后行为（保留/隐藏/退出启动器） | ✅ | 隐藏使用 `ViewportCommand::Visible(false)`，游戏退出后恢复 |
+| 更新检查 | ⛔ | 配置项保留但无更新器；「启动时预取版本清单」控制下载页列表的预加载 |
+| 材质包 / Java 页签 | ✅（只读） | 列出实例 resourcepacks 与本地 Java，不做在线下载 |
+
+---
+
+## 前端改造（Blue Archive 风格）
+
+设计入口集中在三处，便于继续调整：
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/theme.rs` | 色板、字号、圆角、字体安装、egui 全局 `Visuals`（输入框/下拉/滚动条的 BA 化） |
+| `src/widgets.rs` | 按钮、勾选、开关、圆形单选、滑杆、输入框、列表行、分类侧栏、弹窗外壳、底部导航图标 |
+| `src/paint.rs` | 斜切几何、BA 背景层、卡片装饰、弹窗拼片、点击光效 |
+
+### 配色与按钮
+
+- 藏青文字 `#2D4664`、深蓝结构 `#2D4C72`、青蓝 `#72DAFF`、浅蓝底 `#EAF4FF`、黄 `#FFD340`。
+- **按钮填充只有四种**：青蓝（主操作）/ 浅蓝（次操作）/ 白 / 黄（确认与「启动」）。
+  藏青、深蓝只用于文字、描边、结构与底栏；错误只用文字与描边表达，没有红色按钮。
+- 斜角：入口卡与「启动」按钮 30°，通用按钮 10°，工具栏/密集区用平直 0°；
+  斜角只作用于背景几何，文字与命中区域始终正立。
+- 按下反馈：167 ms 内缩到 0.95（来自参考关键帧），悬停提亮，禁用保留可读性。
+- 列表行采用平直圆角条 + 左侧细青边（选中态转为实青），避免把所有区域都做成斜卡。
+
+### 设置页
+
+设置页使用参考结构：**浅蓝分类侧栏（`#C5EAFB`）+ 白色选中项 + 浅灰内框 + 白色选项组**，
+组标题前有 3px 青竖线、下方虚线分隔，说明条为浅蓝底；圆形单选保留「白环 + 青蓝渐变中心」。
+弹窗（目录选择、重命名、外置登录、确认、模组详情）共用同一外壳：暗遮罩、
+左侧渐淡三角标题带、居中藏青标题 + 黄色短线、右侧无框藏青关闭叉、独立滚动内容区、固定 footer。
+
+### 背景与动效
+
+- 背景为程序化绘制：天蓝渐变 + 网格 + 交点十字 + 细点 + 透视网格 + 宽斜亮带 +
+  两层几何亮块，透明度按 `0.2 ↔ 0.5`、1.25 秒单程反相往返（对应参考的 TweenAlpha 参数），
+  只动背景，正文与卡片不参与。
+- 底部导航为 BA 默认形式：白底半透明、顶部青线、自绘蓝白浮雕图标、藏青标签、黄色选中线，
+  栏尾放 4 个低对比小图案（△ × ＋ ○）与本地时间。
+- 主标题标志由技能指定的 `nulla2011/bluearchive-logo` 生成器导出（`assets/brand/smcl-logo.png`），
+  全程序仅在顶栏出现一次，其他位置不再复制。
+- 点击光效为轻量 2D 近似（4 枚青色三角碎片 + 一圈扩散环，前景层绘制、不拦截输入、
+  不抢焦点）；「减少动态效果」会同时关闭背景呼吸、弹窗入场位移与点击光效。
+- 参考截图里的贴图（Scenario_Bg / Common_Top_Menu_Bg / Popup_Img_Deco 等）在本项目中
+  用几何绘制近似，没有复制游戏原始素材；这是刻意的体积与授权取舍，详见「限制」。
+
+---
+
+## 相比原版修复/改进的问题
+
+1. **natives 收集**：原版启动前会扫描 `*natives-<os>*.jar` 并硬编码过滤 `3.3.1`，遇到新版本会漏解压；
+   现在完全按版本 JSON 的 `natives`/`classifiers` 与前缀规则解析，缺失时按镜像补齐，启动前重建目录。
+2. **资源索引继承**：`assetIndex` 只写在父版本时会被漏读（原版亦有此问题），现已两级读取。
+3. **下载健壮性**：单文件重试 3 次并回退官方源，新增 45 秒单次读取超时；实测镜像偶发断连不再拖住整批下载。
+4. **UI 渲染线程唤醒**：egui 是反应式重绘，后台任务完成后主动 `request_repaint()`，
+   修复了「版本清单加载完成但界面不刷新」的问题。
+5. **实例重命名**：目录、JSON 文件名、`id`、当前选中项与实例配置一次性同步，并做失败回滚。
+6. **布局溢出**：双列布局按显式矩形分配并裁剪，长路径/长版本名不再把按钮挤出面板；
+   下拉框按像素宽度截断（带省略号）。
+7. **点击光效死锁**：光效状态存在 `Context::data_mut` 里，早期实现把绘制也放在同一个锁内，
+   第一次点击就会卡死界面；现在改为「取状态 → 解锁绘制 → 写回」，并已用真实点击验证粒子与扩散环正常。
+8. **窄窗口布局**：入口卡在宽度不足 660px 时把「启动」按钮移到文字块下方，
+   实例名与账户/Java/内存摘要不再被按钮压住；双列布局在更窄时自动堆叠为单列。
+9. **单文件发布**：去掉 .NET 运行时依赖，附带的 `config.json` 字段与原版完全相同。
+
+---
+
+## 诊断命令
+
+```bash
+smcl --probe <url>                  # 直接 GET 并打印结果（排查镜像/网络）
+smcl --probe-manifest [0|1|2]       # 拉取版本清单并统计正式版数量
+smcl --probe-launch <实例名>        # 只构建启动参数并打印（不启动游戏）
+smcl --install <版本> [0|1|2]       # 命令行安装原版（验证下载管线）
+SMCL_START_PAGE=download|instance|settings|...   # 启动后直接定位页面（开发/截图用）
+SMCL_WINDOW_SIZE=960x640            # 覆盖初始窗口尺寸（窄窗口验收）
+```
+
+---
+
+## 验证记录
+
+在 Linux + Xvfb（1440×960）下逐页截图核对，并用真实网络跑通了以下链路：
+
+- 原版安装 `1.7.10`：686 个资源对象 + 客户端 Jar + 29 个依赖库，SHA1 全部校验，natives 解压 6 个 `.so`；
+- `--probe-launch 1.7.10`：classpath 30 条（客户端 Jar + 29 库，native 包已排除），主类与 `--assetIndex` 正确；
+- `--probe-launch fabric-loader-0.16.9-1.20.1`：正确继承父版本 Jar 与 `assetIndex`，主类取自 Fabric profile；
+- Modrinth 搜索/版本分组/依赖解析在真实 API 下返回正常；
+- 所有页面与 5 类弹窗在 1180×780 与 960×640 下逐页截图核对，无溢出、无裁切；
+- 用 `xdotool` 真实点击验证：导航切换、设置单选项写入 `config.json`、无账户启动的错误日志、
+  点击光效（青色三角碎片 + 扩散环）与点击后界面继续响应。
+
+**未验证**：真实启动 Minecraft 客户端（本机只有 Java 11/17/21，测试用的 1.7.10 需要 Java 8；
+未额外下载 1.20.1 的数百 MB 资源）、Windows/macOS 实机运行、Forge 安装器全流程（需要真实 Java 8/17 与数分钟安装）、
+点击光效的逐帧观感（仅确认绘制与生命周期逻辑）。
+
+---
+
+## 目录结构
+
+```
+src/
+  main.rs         启动、诊断命令、窗口参数
+  app.rs          状态机、事件总线、顶栏 / 底栏 / 背景 / 提示
+  theme.rs        色板、字体、egui 全局样式
+  widgets.rs      BA 控件套件与弹窗外壳
+  paint.rs        斜切几何、背景、装饰、点击光效
+  pages/          home / download / instance / settings / accounts / dialogs
+  services/       config / http / download / version / launch / loader / mods / modrinth /
+                  java / system / log / auth / fabric_ver / app_info
+assets/
+  brand/smcl-logo.png   主标题标志（生成器导出）
+  fonts/smcl-sans.ttf   中文子集（含 LICENSE.txt）
+```
+
+## 许可
+
+- 代码：GPL-3.0-or-later（与上游 SMCL 一致），见 `LICENSE`。
+- 主标题标志：几何与合成沿用 `nulla2011/bluearchive-logo`（MIT）。
+- 中文字体子集：WenQuanYi Micro Hei（Apache-2.0 / GPLv3 + 字体嵌入例外），见 `assets/fonts/LICENSE.txt`。
+- 本项目不包含 Minecraft 游戏文件，也不包含 Blue Archive 的任何原始美术素材。

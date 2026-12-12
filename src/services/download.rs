@@ -1,0 +1,446 @@
+//! 原版安装与并发下载：版本清单、依赖库、资源索引、native 分类包。
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+
+use crate::services::http;
+use crate::services::log::LogLevel;
+use crate::services::version;
+
+pub type ProgressFn = Arc<dyn Fn(usize, usize, &str) + Send + Sync>;
+pub type LogFn = Arc<dyn Fn(&str, LogLevel) + Send + Sync>;
+
+#[derive(Clone, Debug)]
+pub struct ManifestItem {
+    pub id: String,
+    pub kind: String,
+    pub url: String,
+    pub release_time: String,
+}
+
+pub fn fetch_manifest(source: i32) -> Result<Vec<ManifestItem>, String> {
+    let url = http::manifest_url(source);
+    let v = http::get_json(url)?;
+    let mut out = Vec::new();
+    if let Some(list) = v.get("versions").and_then(|x| x.as_array()) {
+        for item in list {
+            let id = item.get("id").and_then(|x| x.as_str()).unwrap_or("");
+            let kind = item.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            let url = item.get("url").and_then(|x| x.as_str()).unwrap_or("");
+            let time = item
+                .get("releaseTime")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            if id.is_empty() || url.is_empty() {
+                continue;
+            }
+            out.push(ManifestItem {
+                id: id.to_owned(),
+                kind: kind.to_owned(),
+                url: url.to_owned(),
+                release_time: time.to_owned(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+pub struct DownloadItem {
+    pub url: String,
+    pub path: PathBuf,
+    pub sha1: String,
+}
+
+pub struct Downloader {
+    pub source: i32,
+    pub threads: usize,
+    pub cancel: Arc<AtomicBool>,
+    pub progress: ProgressFn,
+    pub log: LogFn,
+}
+
+impl Downloader {
+    pub fn new(
+        source: i32,
+        threads: usize,
+        cancel: Arc<AtomicBool>,
+        progress: ProgressFn,
+        log: LogFn,
+    ) -> Self {
+        Self {
+            source,
+            threads,
+            cancel,
+            progress,
+            log,
+        }
+    }
+
+    /// 下载单个文件：已存在且 SHA1 匹配则跳过。返回是否真的写入。
+    pub fn fetch(&self, item: &DownloadItem) -> Result<bool, String> {
+        fetch_one(self.source, item)
+    }
+
+    /// 多线程下载，返回失败项描述。
+    pub fn fetch_all(&self, items: Vec<DownloadItem>) -> Vec<String> {
+        let total = items.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let queue = Arc::new(Mutex::new(items));
+        let cursor = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        let failures: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let workers = self.threads.clamp(1, 64).min(total);
+
+        (self.progress)(0, total, "准备下载...");
+
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            let queue = queue.clone();
+            let cursor = cursor.clone();
+            let done = done.clone();
+            let failures = failures.clone();
+            let cancel = self.cancel.clone();
+            let progress = self.progress.clone();
+            let log = self.log.clone();
+            let source = self.source;
+
+            handles.push(std::thread::spawn(move || {
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = {
+                        let q = queue.lock().unwrap();
+                        if cursor.load(Ordering::Relaxed) >= q.len() {
+                            break;
+                        }
+                        let i = cursor.fetch_add(1, Ordering::Relaxed);
+                        if i >= q.len() {
+                            break;
+                        }
+                        (q[i].clone(), i)
+                    };
+                    let (item, _) = idx;
+                    let name = item
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+
+                    let result = fetch_one(source, &item);
+
+                    match result {
+                        Ok(fresh) => {
+                            let c = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            if fresh {
+                                progress(c, total, &name);
+                            } else {
+                                progress(c, total, &format!("{name}（已存在）"));
+                            }
+                        }
+                        Err(e) => {
+                            log(&format!("下载失败 {name}: {e}"), LogLevel::Warn);
+                            failures.lock().unwrap().push(e);
+                            let c = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            progress(c, total, &name);
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+        let out = failures.lock().unwrap().clone();
+        out
+    }
+}
+
+fn fetch_one(source: i32, item: &DownloadItem) -> Result<bool, String> {
+    if item.path.is_file() && http::sha1_matches(&item.path, &item.sha1) {
+        return Ok(false);
+    }
+    let url = if item.url.starts_with("https://bmclapi2.bangbang93.com")
+        || item.url.starts_with("https://download.mcbbs.net")
+    {
+        item.url.clone()
+    } else {
+        http::mirror(&item.url, source)
+    };
+    // 镜像偶发断连：每个文件最多重试 3 次（含一次回退到官方源）
+    let mut candidates = vec![url.clone()];
+    if url != item.url {
+        candidates.push(item.url.clone());
+    }
+    let mut last = String::from("未知错误");
+    for attempt in 0..3 {
+        let target = &candidates[attempt.min(candidates.len() - 1)];
+        match http::download_to_file(target, &item.path) {
+            Ok(_) => {
+                if !item.sha1.is_empty() && !http::sha1_matches(&item.path, &item.sha1) {
+                    let _ = std::fs::remove_file(&item.path);
+                    last = format!("SHA1 校验失败：{}", item.path.display());
+                    continue;
+                }
+                return Ok(true);
+            }
+            Err(e) => {
+                last = e;
+                std::thread::sleep(std::time::Duration::from_millis(220 * (attempt as u64 + 1)));
+            }
+        }
+    }
+    Err(last)
+}
+
+fn download_item_for(url: &str, path: PathBuf, sha1: &str) -> DownloadItem {
+    DownloadItem {
+        url: url.to_owned(),
+        path,
+        sha1: sha1.to_owned(),
+    }
+}
+
+/// 安装原版：版本 JSON → 客户端 Jar → 依赖库 → native 分类包 → 资源索引。
+pub fn install_version(
+    minecraft_root: &Path,
+    version_id: &str,
+    json_url: &str,
+    dl: &Downloader,
+) -> Result<(), String> {
+    let versions_dir = minecraft_root.join("versions").join(version_id);
+    let natives_dir = versions_dir.join("natives");
+    let libraries_root = minecraft_root.join("libraries");
+    std::fs::create_dir_all(&versions_dir).map_err(|e| format!("创建版本目录失败: {e}"))?;
+    std::fs::create_dir_all(&natives_dir).map_err(|e| format!("创建 natives 失败: {e}"))?;
+
+    (dl.log)(
+        &format!("开始安装原版 {version_id}: {json_url}"),
+        LogLevel::Info,
+    );
+
+    let json_url_r = http::mirror(json_url, dl.source);
+    let body = http::get_string(&json_url_r)?;
+    let json_path = versions_dir.join(format!("{version_id}.json"));
+    std::fs::write(&json_path, &body).map_err(|e| format!("写入版本 JSON 失败: {e}"))?;
+    let root: Value = serde_json::from_str(&body).map_err(|e| format!("版本 JSON 解析失败: {e}"))?;
+
+    let mut items: Vec<DownloadItem> = Vec::new();
+    let mut native_jars: Vec<PathBuf> = Vec::new();
+
+    if let Some(client) = root.get("downloads").and_then(|d| d.get("client")) {
+        let url = client.get("url").and_then(|u| u.as_str()).unwrap_or("");
+        let sha1 = client.get("sha1").and_then(|u| u.as_str()).unwrap_or("");
+        if !url.is_empty() {
+            items.push(download_item_for(
+                url,
+                versions_dir.join(format!("{version_id}.jar")),
+                sha1,
+            ));
+        }
+    }
+
+    let os = http::os_key();
+    let arch = http::arch_bits();
+
+    if let Some(libs) = root.get("libraries").and_then(|l| l.as_array()) {
+        for lib in libs {
+            if let Some(rules) = lib.get("rules") {
+                if !version::rules_allow(rules) {
+                    continue;
+                }
+            }
+            let name = lib.get("name").and_then(|n| n.as_str()).unwrap_or("");
+
+            if let Some(art) = lib.get("downloads").and_then(|d| d.get("artifact")) {
+                let path = art.get("path").and_then(|p| p.as_str()).unwrap_or("");
+                let url = art.get("url").and_then(|u| u.as_str()).unwrap_or("");
+                let sha1 = art.get("sha1").and_then(|u| u.as_str()).unwrap_or("");
+                if !path.is_empty() && !url.is_empty() {
+                    let dest = libraries_root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    let is_native = path.contains("natives") || name.contains("natives-");
+                    if is_native {
+                        // 只取当前平台的 native
+                        if name.contains("natives-") && !path.contains(&format!("natives-{os}")) {
+                            continue;
+                        }
+                        if !native_jars.contains(&dest) {
+                            native_jars.push(dest.clone());
+                        }
+                    }
+                    items.push(download_item_for(url, dest, sha1));
+                }
+            }
+
+            if let Some(natives_obj) = lib.get("natives") {
+                if let Some(tpl) = natives_obj.get(os).and_then(|v| v.as_str()) {
+                    let classifier = tpl.replace("${arch}", arch);
+                    if let Some(obj) = lib
+                        .get("downloads")
+                        .and_then(|d| d.get("classifiers"))
+                        .and_then(|c| c.get(&classifier))
+                    {
+                        let path = obj.get("path").and_then(|p| p.as_str()).unwrap_or("");
+                        let url = obj.get("url").and_then(|u| u.as_str()).unwrap_or("");
+                        let sha1 = obj.get("sha1").and_then(|u| u.as_str()).unwrap_or("");
+                        if !path.is_empty() && !url.is_empty() {
+                            let dest =
+                                libraries_root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                            if !native_jars.contains(&dest) {
+                                native_jars.push(dest.clone());
+                            }
+                            items.push(download_item_for(url, dest, sha1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (dl.log)(
+        &format!(
+            "下载队列：{} 个依赖文件，{} 个原生库",
+            items.len(),
+            native_jars.len()
+        ),
+        LogLevel::Info,
+    );
+    let failures = dl.fetch_all(items);
+    if !failures.is_empty() {
+        (dl.log)(
+            &format!("{} 个文件下载失败，示例：{}", failures.len(), failures[0]),
+            LogLevel::Error,
+        );
+    }
+
+    let client_jar = versions_dir.join(format!("{version_id}.jar"));
+    if !client_jar.is_file() {
+        return Err(format!(
+            "客户端 Jar 缺失：{}（请检查网络或更换下载源）",
+            client_jar.display()
+        ));
+    }
+
+    // 资源索引 + objects
+    if let Some(index) = root.get("assetIndex") {
+        let index_id = index.get("id").and_then(|x| x.as_str()).unwrap_or("legacy");
+        let index_url = index.get("url").and_then(|x| x.as_str()).unwrap_or("");
+        if !index_url.is_empty() {
+            let index_dir = minecraft_root.join("assets").join("indexes");
+            std::fs::create_dir_all(&index_dir)
+                .map_err(|e| format!("创建资源索引目录失败: {e}"))?;
+            let text = http::get_string(&http::mirror(index_url, dl.source))?;
+            std::fs::write(index_dir.join(format!("{index_id}.json")), &text)
+                .map_err(|e| format!("写入资源索引失败: {e}"))?;
+
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                let mut assets: Vec<DownloadItem> = Vec::new();
+                if let Some(objects) = v.get("objects").and_then(|o| o.as_object()) {
+                    let base = http::asset_base(dl.source);
+                    for (_key, obj) in objects {
+                        let hash = obj.get("hash").and_then(|h| h.as_str()).unwrap_or("");
+                        if hash.len() < 2 {
+                            continue;
+                        }
+                        let sub = &hash[0..2];
+                        assets.push(DownloadItem {
+                            url: format!("{base}/{sub}/{hash}"),
+                            path: minecraft_root
+                                .join("assets")
+                                .join("objects")
+                                .join(sub)
+                                .join(hash),
+                            sha1: hash.to_owned(),
+                        });
+                    }
+                }
+                (dl.log)(
+                    &format!("资源对象 {} 个，开始批量下载", assets.len()),
+                    LogLevel::Info,
+                );
+                let failures = dl.fetch_all(assets);
+                if !failures.is_empty() {
+                    (dl.log)(
+                        &format!(
+                            "{} 个资源文件下载失败（游戏内可能出现缺失贴图）",
+                            failures.len()
+                        ),
+                        LogLevel::Warn,
+                    );
+                }
+            }
+        }
+    }
+
+    // 解压 natives
+    let mut count = 0;
+    for jar in &native_jars {
+        if jar.is_file() {
+            count += version::extract_natives(jar, &natives_dir);
+        }
+    }
+    (dl.log)(
+        &format!("原生库解压完成：{count} 个文件"),
+        LogLevel::Info,
+    );
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct LoaderVersion {
+    pub version: String,
+    pub build: i64,
+}
+
+pub fn fetch_fabric_loader_versions(mc_version: &str) -> Result<Vec<String>, String> {
+    let url = format!("https://meta.fabricmc.net/v2/versions/loader/{mc_version}");
+    let v = http::get_json(&url)?;
+    let mut out = Vec::new();
+    if let Some(list) = v.as_array() {
+        for item in list {
+            if let Some(ver) = item
+                .get("loader")
+                .and_then(|l| l.get("version"))
+                .and_then(|v| v.as_str())
+            {
+                out.push(ver.to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn fetch_forge_loader_versions(mc_version: &str) -> Result<Vec<LoaderVersion>, String> {
+    let url = format!("https://bmclapi2.bangbang93.com/forge/minecraft/{mc_version}");
+    let v = http::get_json(&url)?;
+    let mut out = Vec::new();
+    if let Some(list) = v.as_array() {
+        for item in list {
+            let Some(ver) = item.get("version").and_then(|x| x.as_str()) else {
+                continue;
+            };
+            let build = item.get("build").and_then(|x| x.as_i64()).unwrap_or(0);
+            out.push(LoaderVersion {
+                version: ver.to_owned(),
+                build,
+            });
+        }
+    }
+    out.sort_by(|a, b| b.build.cmp(&a.build));
+    Ok(out)
+}
+
+/// 判断终端里是否已经存在该实例（用于安装完成后刷新列表）。
+pub fn instance_exists(minecraft_root: &Path, name: &str) -> bool {
+    minecraft_root
+        .join("versions")
+        .join(name)
+        .join(format!("{name}.json"))
+        .is_file()
+}

@@ -1,0 +1,5 @@
+/target
+.minecraft-test
+*.log
+config.json
+logs/

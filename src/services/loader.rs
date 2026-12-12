@@ -1,0 +1,479 @@
+//! 模组加载器安装：Fabric（纯 JSON 拼装）与 Forge（运行官方安装器）。
+
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::services::config::append_service_log;
+use crate::services::download::{Downloader, LogFn};
+use crate::services::log::LogLevel;
+use crate::services::{http, system};
+
+fn maven_rel(name: &str) -> Option<String> {
+    let parts: Vec<&str> = name.split(':').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let group = parts[0].replace('.', "/");
+    let artifact = parts[1];
+    let version = parts[2];
+    let classifier = parts.get(3).map(|c| format!("-{c}")).unwrap_or_default();
+    Some(format!(
+        "{group}/{artifact}/{version}/{artifact}-{version}{classifier}.jar"
+    ))
+}
+
+/// 安装 Fabric Loader：拉取 profile JSON、改写 id、下载其声明的依赖库。
+pub fn install_fabric(
+    minecraft_root: &Path,
+    mc_version: &str,
+    loader_version: &str,
+    instance: &str,
+    dl: &Downloader,
+) -> Result<(), String> {
+    let version_dir = minecraft_root.join("versions").join(instance);
+    std::fs::create_dir_all(&version_dir).map_err(|e| format!("创建实例目录失败: {e}"))?;
+
+    let url = format!(
+        "https://meta.fabricmc.net/v2/versions/loader/{mc_version}/{loader_version}/profile/json"
+    );
+    (dl.log)(&format!("获取 Fabric 配置：{url}"), LogLevel::Info);
+    let body = http::get_string(&url)?;
+    let mut value: Value =
+        serde_json::from_str(&body).map_err(|e| format!("Fabric 配置解析失败: {e}"))?;
+    value["id"] = Value::String(instance.to_owned());
+    let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
+    std::fs::write(version_dir.join(format!("{instance}.json")), &text)
+        .map_err(|e| format!("写入 Fabric 版本 JSON 失败: {e}"))?;
+
+    let libraries = value
+        .get("libraries")
+        .and_then(|l| l.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let total = libraries.len();
+    let mut done = 0usize;
+
+    for lib in libraries {
+        let name = lib.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        let base_url = lib.get("url").and_then(|u| u.as_str()).unwrap_or("");
+        if name.is_empty() || base_url.is_empty() {
+            continue;
+        }
+        let Some(rel) = maven_rel(name) else {
+            continue;
+        };
+        let base = if base_url.ends_with('/') {
+            base_url.to_owned()
+        } else {
+            format!("{base_url}/")
+        };
+        let file_name = rel.rsplit('/').next().unwrap_or("lib.jar");
+        let dest = minecraft_root
+            .join("libraries")
+            .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+
+        let needs = match std::fs::metadata(&dest) {
+            Ok(m) => m.len() < 1024,
+            Err(_) => true,
+        };
+        if needs {
+            if dest.exists() {
+                let _ = std::fs::remove_file(&dest);
+            }
+            http::download_to_file(&format!("{base}{rel}"), &dest)
+                .map_err(|e| format!("下载 Fabric 依赖失败 {file_name}: {e}"))?;
+        }
+        done += 1;
+        (dl.progress)(done, total, file_name);
+    }
+
+    (dl.log)(
+        &format!("Fabric Loader {loader_version} 安装完成（{done} 个依赖库）"),
+        LogLevel::Info,
+    );
+    Ok(())
+}
+
+pub struct ForgeInstallResult {
+    pub version_name: String,
+    pub verified: bool,
+    pub summary: String,
+}
+
+fn require_launcher_profiles(minecraft_root: &Path, log: &LogFn) {
+    let standard = minecraft_root.join("launcher_profiles.json");
+    let store = minecraft_root.join("launcher_profiles_microsoft_store.json");
+    if store.is_file() {
+        log("已存在 Microsoft Store 版 launcher profiles", LogLevel::Info);
+        return;
+    }
+    if standard.is_file() {
+        if let Ok(text) = std::fs::read_to_string(&standard) {
+            if serde_json::from_str::<Value>(&text).is_ok() {
+                log("launcher_profiles.json 有效，跳过生成", LogLevel::Debug);
+                return;
+            }
+        }
+        let backup = standard.with_extension(format!(
+            "broken-{}",
+            chrono::Local::now().format("%Y%m%d%H%M%S")
+        ));
+        let _ = std::fs::rename(&standard, &backup);
+        log(
+            &format!("launcher_profiles.json 损坏，已备份到 {}", backup.display()),
+            LogLevel::Warn,
+        );
+    }
+    let json = serde_json::json!({ "profiles": {}, "settings": {}, "version": 3 });
+    if let Ok(text) = serde_json::to_string_pretty(&json) {
+        let _ = std::fs::write(&standard, text);
+        log("已创建最小 launcher_profiles.json", LogLevel::Info);
+    }
+}
+
+fn installer_candidates(
+    mc_version: &str,
+    forge_version: &str,
+    build: Option<i64>,
+    source: i32,
+) -> Vec<(&'static str, String)> {
+    let official = format!(
+        "https://maven.minecraftforge.net/net/minecraftforge/forge/{mc_version}-{forge_version}/forge-{mc_version}-{forge_version}-installer.jar"
+    );
+    let bmcl = build.map(|b| format!("https://bmclapi2.bangbang93.com/forge/download/{b}"));
+    let mut out = Vec::new();
+    if source == http::SOURCE_BMCLAPI {
+        if let Some(u) = &bmcl {
+            out.push(("bmclapi", u.clone()));
+        }
+        out.push(("official", official));
+    } else {
+        out.push(("official", official));
+        if let Some(u) = &bmcl {
+            out.push(("bmclapi", u.clone()));
+        }
+    }
+    out
+}
+
+fn download_installer(
+    mc_version: &str,
+    forge_version: &str,
+    build: Option<i64>,
+    source: i32,
+    dest: &Path,
+    log: &LogFn,
+) -> Result<(), String> {
+    let candidates = installer_candidates(mc_version, forge_version, build, source);
+    let mut last_err = String::from("未知错误");
+    for (name, url) in &candidates {
+        log(&format!("尝试安装器下载源 {name}: {url}"), LogLevel::Info);
+        match http::get_bytes(url) {
+            Ok(data) => {
+                if data.len() < 1024 || data[0] != 0x50 || data[1] != 0x4B {
+                    last_err = format!("{name} 返回的内容不是有效 Jar");
+                    log(&last_err, LogLevel::Warn);
+                    continue;
+                }
+                if let Some(dir) = dest.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                std::fs::write(dest, &data).map_err(|e| format!("写入安装器失败: {e}"))?;
+                log(
+                    &format!("安装器下载完成：{} 字节", data.len()),
+                    LogLevel::Info,
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                last_err = format!("{name} 下载失败: {e}");
+                log(&last_err, LogLevel::Warn);
+            }
+        }
+    }
+    Err(format!(
+        "Forge 安装器下载失败（已尝试 {} 个源）：{last_err}",
+        candidates.len()
+    ))
+}
+
+fn predict_version(installer: &Path, log: &LogFn) -> Option<String> {
+    let file = std::fs::File::open(installer).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let mut entry = archive.by_name("install_profile.json").ok()?;
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut entry, &mut text).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let version = v.get("version").and_then(|x| x.as_str())?.to_owned();
+    log(
+        &format!("安装器将生成版本目录：{version}"),
+        LogLevel::Info,
+    );
+    Some(version)
+}
+
+fn run_installer(
+    java: &str,
+    installer: &Path,
+    minecraft_root: &Path,
+    log: &LogFn,
+) -> Result<(), String> {
+    let mut cmd = Command::new(java);
+    cmd.arg("-jar")
+        .arg(installer)
+        .arg("--installClient")
+        .arg(minecraft_root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动安装器进程（{java}）：{e}"))?;
+
+    let stdout_lines: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    if let Some(out) = child.stdout.take() {
+        let sink = stdout_lines.clone();
+        let log = log.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                append_service_log("forge.stdout", "DEBUG", &line);
+                if let Ok(mut v) = sink.lock() {
+                    if v.len() < 400 {
+                        v.push(line.clone());
+                    }
+                }
+                log(&line, LogLevel::Debug);
+            }
+        });
+    }
+    if let Some(err) = child.stderr.take() {
+        let sink = stdout_lines.clone();
+        let log = log.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                append_service_log("forge.stderr", "WARN", &line);
+                if let Ok(mut v) = sink.lock() {
+                    if v.len() < 400 {
+                        v.push(line.clone());
+                    }
+                }
+                log(&line, LogLevel::Warn);
+            }
+        });
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(15 * 60);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let tail = stdout_lines
+                    .lock()
+                    .map(|v| {
+                        let start = v.len().saturating_sub(12);
+                        v[start..].join("\n")
+                    })
+                    .unwrap_or_default();
+                return Err(format!(
+                    "Forge 安装器退出码 {}。\n尾部输出：\n{tail}",
+                    status.code().unwrap_or(-1)
+                ));
+            }
+            Ok(None) => {
+                if Instant::now() > deadline {
+                    let _ = child.kill();
+                    return Err("Forge 安装超时（超过 15 分钟），已终止安装进程。".to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Err(e) => return Err(format!("等待安装器失败: {e}")),
+        }
+    }
+}
+
+fn verify_installation(minecraft_root: &Path, version: &str, mc_version: &str) -> (bool, String) {
+    let json_path = minecraft_root
+        .join("versions")
+        .join(version)
+        .join(format!("{version}.json"));
+    let Ok(text) = std::fs::read_to_string(&json_path) else {
+        return (false, format!("版本 JSON 不存在: {}", json_path.display()));
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return (false, "版本 JSON 无法解析".to_owned());
+    };
+    let main_class = v
+        .get("mainClass")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let inherits = v
+        .get("inheritsFrom")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let libs = v
+        .get("libraries")
+        .and_then(|l| l.as_array())
+        .map(|l| l.len())
+        .unwrap_or(0);
+    let base_jar = minecraft_root
+        .join("versions")
+        .join(mc_version)
+        .join(format!("{mc_version}.jar"))
+        .is_file();
+    let has_add_opens = v
+        .to_string()
+        .contains("--add-opens");
+    let verified = !main_class.is_empty() && libs > 0 && base_jar;
+    let summary = format!(
+        "mainClass={main_class}, inheritsFrom={inherits}, libraries={libs}, addOpens={has_add_opens}, baseJar={base_jar}"
+    );
+    (verified, summary)
+}
+
+/// 安装 Forge 客户端（下载安装器 → 静默运行 → 检测/重命名 → 校验）。
+#[allow(clippy::too_many_arguments)]
+pub fn install_forge(
+    minecraft_root: &Path,
+    mc_version: &str,
+    forge_version: &str,
+    build: Option<i64>,
+    source: i32,
+    java: &str,
+    custom_name: Option<&str>,
+    dl: &Downloader,
+) -> Result<ForgeInstallResult, String> {
+    let log = dl.log.clone();
+    let versions_root = minecraft_root.join("versions");
+    std::fs::create_dir_all(&versions_root).map_err(|e| format!("创建 versions 失败: {e}"))?;
+
+    let installer = std::env::temp_dir().join(format!(
+        "forge-installer-{mc_version}-{forge_version}-{}.jar",
+        std::process::id()
+    ));
+
+    append_service_log(
+        "forge.install",
+        "INFO",
+        &format!("开始安装 MC={mc_version} Forge={forge_version} build={build:?} java={java}"),
+    );
+
+    let result = (|| -> Result<ForgeInstallResult, String> {
+        (dl.progress)(0, 1, "正在下载 Forge 安装器...");
+        download_installer(
+            mc_version,
+            forge_version,
+            build,
+            source,
+            &installer,
+            &log,
+        )?;
+
+        let predicted = predict_version(&installer, &log);
+        let default_name = predicted
+            .clone()
+            .unwrap_or_else(|| format!("{mc_version}-forge-{forge_version}"));
+        let has_custom = custom_name.map(|s| !s.trim().is_empty()).unwrap_or(false);
+
+        let mut final_name = default_name.clone();
+        if has_custom {
+            let requested = custom_name.unwrap_or("");
+            final_name = system::resolve_instance_name(
+                requested,
+                &default_name,
+                mc_version,
+                &versions_root,
+                system::LoaderKind::Forge,
+            )?;
+            if final_name != default_name && versions_root.join(&final_name).exists() {
+                return Err(format!(
+                    "目标实例名已存在：versions/{final_name}。请更换名称，或先删除旧实例。"
+                ));
+            }
+        }
+
+        require_launcher_profiles(minecraft_root, &log);
+
+        let before: Vec<String> = system::list_version_dirs(&versions_root);
+
+        (dl.progress)(0, 1, "正在静默安装 Forge（首次安装可能需要几分钟）...");
+        run_installer(java, &installer, minecraft_root, &log)
+            .inspect_err(|e| append_service_log("forge.installer", "ERROR", e))?;
+
+        let created = if let Some(p) = &predicted {
+            if versions_root.join(p).is_dir() {
+                Some(p.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+        .or_else(|| {
+            let after = system::list_version_dirs(&versions_root);
+            after
+                .into_iter()
+                .find(|n| !before.contains(n) && is_forge_version(&versions_root, n, mc_version))
+        })
+        .ok_or_else(|| {
+            "Forge 安装结束，但未在 versions 目录找到新生成的版本，请刷新版本列表".to_owned()
+        })?;
+
+        let target = if has_custom { final_name.clone() } else { created.clone() };
+        if created != target {
+            (dl.progress)(0, 1, &format!("重命名实例 {created} → {target}"));
+            system::rename_version_dir(&versions_root, &created, &target)?;
+        }
+
+        let (verified, summary) = verify_installation(minecraft_root, &target, mc_version);
+        append_service_log(
+            "forge.verify",
+            if verified { "INFO" } else { "WARN" },
+            &summary,
+        );
+        (dl.progress)(1, 1, &format!("Forge 安装完成：{target}"));
+
+        Ok(ForgeInstallResult {
+            version_name: target,
+            verified,
+            summary,
+        })
+    })();
+
+    let _ = std::fs::remove_file(&installer);
+    result
+}
+
+fn is_forge_version(versions_root: &Path, name: &str, mc_version: &str) -> bool {
+    let json = versions_root.join(name).join(format!("{name}.json"));
+    let Ok(text) = std::fs::read_to_string(&json) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    if let Some(inherit) = v.get("inheritsFrom").and_then(|x| x.as_str()) {
+        if !inherit.eq_ignore_ascii_case(mc_version) {
+            return false;
+        }
+    }
+    name.to_lowercase().contains("forge")
+        || v.get("mainClass")
+            .and_then(|m| m.as_str())
+            .map(|m| m.contains("cpw.mods") || m.contains("bootstraplauncher"))
+            .unwrap_or(false)
+}

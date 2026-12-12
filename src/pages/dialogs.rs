@@ -1,0 +1,576 @@
+//! 弹窗：目录选择、实例重命名、外置登录、确认操作、模组详情。
+//!
+//! 统一使用 `widgets::modal` 外壳：暗遮罩 + 标题带（左三角/居中标题/黄线/藏青叉）
+//! + 独立滚动的内容区 + 固定 footer。
+
+use std::path::PathBuf;
+
+use eframe::egui::{self, Align, Color32, Layout, Rect, ScrollArea, Sense, Vec2};
+
+use crate::app::{App, ConfirmAction, Dialog, LoginForm};
+use crate::pages::{accounts, download as download_page};
+use crate::services::{mods, system};
+use crate::theme::*;
+use crate::widgets::{self, Btn, BtnKind, ModalSpec};
+
+pub fn ui(app: &mut App, ctx: &egui::Context) {
+    if app.mod_detail.is_some() {
+        mod_detail(app, ctx);
+        return;
+    }
+
+    let dialog = std::mem::replace(&mut app.dialog, Dialog::None);
+    match dialog {
+        Dialog::None => {}
+        Dialog::Folder(path) => folder(app, ctx, path),
+        Dialog::RenameInstance(name) => rename_instance(app, ctx, name),
+        Dialog::Login(form) => login(app, ctx, form),
+        Dialog::Confirm {
+            title,
+            text,
+            action,
+        } => confirm(app, ctx, title, text, action),
+        Dialog::ModDetail => {}
+    }
+}
+
+fn folder(app: &mut App, ctx: &egui::Context, path: String) {
+    let mut current = PathBuf::from(&path);
+    if current.as_os_str().is_empty() {
+        current = PathBuf::from(&app.cfg.minecraft_root);
+    }
+    let mut navigate: Option<PathBuf> = None;
+    let mut accepted = false;
+    let mut cancelled = false;
+
+    let (result, _) = widgets::modal(
+        ctx,
+        ModalSpec {
+            id: "dlg_folder",
+            title: "选择游戏根目录",
+            width: 620.0,
+            max_height: 520.0,
+            height: 470.0,
+        },
+        |ui| {
+            widgets::galley(
+                ui,
+                &current.display().to_string(),
+                F_SMALL,
+                INK,
+                true,
+                ui.available_width(),
+            );
+            ui.add_space(6.0);
+            let mut entries: Vec<PathBuf> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&current) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        entries.push(p);
+                    }
+                }
+            }
+            entries.sort();
+            ScrollArea::vertical()
+                .id_salt("folder_scroll")
+                .max_height(320.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if let Some(parent) = current.parent() {
+                        if widgets::button(ui, Btn::new(".. 上级目录", BtnKind::Ghost).h(32.0)) {
+                            navigate = Some(parent.to_path_buf());
+                        }
+                    }
+                    for dir in entries {
+                        let label = format!(
+                            "{}  {}",
+                            if dir.join("versions").is_dir() {
+                                "◆"
+                            } else {
+                                "▶"
+                            },
+                            dir.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        );
+                        if widgets::button(ui, Btn::new(&label, BtnKind::White).h(34.0).w(ui.available_width() - 8.0)) {
+                            navigate = Some(dir);
+                        }
+                        ui.add_space(2.0);
+                    }
+                });
+        },
+        |ui| {
+            if widgets::button(ui, Btn::new("使用此目录", BtnKind::Accent).h(40.0)) {
+                accepted = true;
+            }
+            if widgets::button(ui, Btn::new("取消", BtnKind::Secondary).h(40.0)) {
+                cancelled = true;
+            }
+        },
+    );
+    let _ = result;
+
+    if let Some(next) = navigate {
+        app.dialog = Dialog::Folder(next.display().to_string());
+        return;
+    }
+    if accepted {
+        let chosen = current.display().to_string();
+        app.cfg.minecraft_root = chosen.clone();
+        app.mark_dirty();
+        app.log(format!("游戏根目录已切换为 {chosen}"));
+        app.refresh_versions();
+        app.refresh_java();
+        return;
+    }
+    if !cancelled {
+        app.dialog = Dialog::Folder(current.display().to_string());
+    }
+}
+
+fn rename_instance(app: &mut App, ctx: &egui::Context, old: String) {
+    let mut input = app
+        .acct
+        .editing
+        .as_ref()
+        .map(|(_, n)| n.clone())
+        .unwrap_or_else(|| old.clone());
+    // 复用 acct.editing 保存重命名草稿（键值固定为 "__rename__"）
+    if let Some((key, value)) = app.acct.editing.clone() {
+        if key == "__rename__" {
+            input = value;
+        }
+    }
+    let mut error = String::new();
+    let mut accept = false;
+    let mut cancel = false;
+
+    let (_, _) = widgets::modal(
+        ctx,
+        ModalSpec {
+            id: "dlg_rename",
+            title: "重命名实例",
+            width: 520.0,
+            max_height: 360.0,
+            height: 300.0,
+        },
+        |ui| {
+            widgets::galley(
+                ui,
+                &format!("当前实例：{old}"),
+                F_SMALL,
+                INK,
+                true,
+                ui.available_width(),
+            );
+            ui.add_space(8.0);
+            let resp = widgets::field(ui, "新实例名称", &mut input, "例如 MyPack");
+            if resp.changed() {
+                app.acct.editing = Some(("__rename__".to_owned(), input.clone()));
+            }
+            widgets::hint_wrapped(
+                ui,
+                "版本目录、版本 JSON 与内部 id 会一起改名；名称不能与基础版本相同。",
+            );
+            widgets::error_text(ui, &error);
+            if app.acct.editing.as_ref().map(|(k, _)| k.as_str()) == Some("__rename__") {
+                app.acct.editing = Some(("__rename__".to_owned(), input.clone()));
+            } else {
+                app.acct.editing = Some(("__rename__".to_owned(), input.clone()));
+            }
+        },
+        |ui| {
+            if widgets::button(ui, Btn::new("确认重命名", BtnKind::Accent).h(40.0)) {
+                accept = true;
+            }
+            if widgets::button(ui, Btn::new("取消", BtnKind::Secondary).h(40.0)) {
+                cancel = true;
+            }
+        },
+    );
+
+    if cancel {
+        app.acct.editing = None;
+        return;
+    }
+    if accept {
+        let new_name = input.trim().to_owned();
+        if new_name.is_empty() || new_name == old {
+            app.toast("请输入不同的实例名称");
+            app.acct.editing = Some(("__rename__".to_owned(), input));
+            app.dialog = Dialog::RenameInstance(old);
+            return;
+        }
+        if let Err(e) = system::validate_name(&new_name, &old, system::LoaderKind::Vanilla) {
+            error = e;
+            app.toast(error.clone());
+            app.acct.editing = Some(("__rename__".to_owned(), input));
+            app.dialog = Dialog::RenameInstance(old);
+            return;
+        }
+        let versions_root = PathBuf::from(&app.cfg.minecraft_root).join("versions");
+        match system::rename_version_dir(&versions_root, &old, &new_name) {
+            Ok(()) => {
+                app.acct.editing = None;
+                app.log(format!("实例已重命名：{old} → {new_name}"));
+                app.toast("实例重命名完成");
+                app.refresh_versions();
+                let loaded = crate::services::config::load_instance_config(
+                    &app.cfg.minecraft_root,
+                    &new_name,
+                );
+                app.inst.name = new_name.clone();
+                app.inst.cfg = loaded;
+                app.cfg.selected_game_version = Some(new_name.clone());
+                app.selected_version = Some(new_name);
+                app.mark_dirty();
+            }
+            Err(e) => {
+                app.toast(format!("重命名失败：{e}"));
+                app.log_error(format!("重命名失败：{e}"));
+                app.acct.editing = None;
+            }
+        }
+        return;
+    }
+    app.acct.editing = None;
+    app.dialog = Dialog::RenameInstance(old);
+}
+
+fn login(app: &mut App, ctx: &egui::Context, form: LoginForm) {
+    let mut username = form.username.clone();
+    let mut password = form.password.clone();
+    let mut submit = false;
+    let mut cancel = false;
+    let busy = form.busy;
+    let error = form.error.clone();
+
+    let (_, _) = widgets::modal(
+        ctx,
+        ModalSpec {
+            id: "dlg_login",
+            title: "LittleSkin 外置登录",
+            width: 520.0,
+            max_height: 420.0,
+            height: 380.0,
+        },
+        |ui| {
+            widgets::hint_wrapped(
+                ui,
+                "使用 LittleSkin 皮肤站账户登录，可获得外置皮肤与 Yggdrasil 认证令牌。密码仅用于本次登录请求。",
+            );
+            ui.add_space(8.0);
+            let r1 = widgets::field(ui, "邮箱 / 用户名", &mut username, "you@example.com");
+            let r2 = widgets::field_password(ui, "密码", &mut password, "请输入密码");
+            let _ = (r1, r2);
+            widgets::error_text(ui, &error);
+            if busy {
+                widgets::galley(
+                    ui,
+                    "正在登录...",
+                    F_SMALL,
+                    MUTED,
+                    false,
+                    ui.available_width(),
+                );
+            }
+        },
+        |ui| {
+            if widgets::button(
+                ui,
+                Btn::new(if busy { "登录中..." } else { "登录" }, BtnKind::Accent)
+                    .h(40.0)
+                    .enabled(!busy),
+            ) {
+                submit = true;
+            }
+            if widgets::button(ui, Btn::new("取消", BtnKind::Secondary).h(40.0)) {
+                cancel = true;
+            }
+        },
+    );
+
+    if cancel {
+        return;
+    }
+    if submit {
+        accounts::login(app, username.clone(), password.clone());
+        // 保留弹窗并进入 busy 态，等待 LoginOk/LoginFailed 事件
+        if let Dialog::Login(_) = app.dialog {
+        } else {
+            app.dialog = Dialog::Login(LoginForm {
+                username,
+                password,
+                error: String::new(),
+                busy: true,
+            });
+        }
+        return;
+    }
+    app.dialog = Dialog::Login(LoginForm {
+        username,
+        password,
+        error,
+        busy,
+    });
+}
+
+fn confirm(app: &mut App, ctx: &egui::Context, title: String, text: String, action: ConfirmAction) {
+    let mut accept = false;
+    let mut cancel = false;
+    let (_, _) = widgets::modal(
+        ctx,
+        ModalSpec {
+            id: "dlg_confirm",
+            title: &title,
+            width: 460.0,
+            max_height: 300.0,
+            height: 250.0,
+        },
+        |ui| {
+            widgets::galley(ui, &text, F_BODY, INK, false, ui.available_width());
+        },
+        |ui| {
+            if widgets::button(ui, Btn::new("确认", BtnKind::Accent).h(40.0)) {
+                accept = true;
+            }
+            if widgets::button(ui, Btn::new("取消", BtnKind::Secondary).h(40.0)) {
+                cancel = true;
+            }
+        },
+    );
+    if cancel {
+        app.confirm_action = None;
+        return;
+    }
+    if accept {
+        match action {
+            ConfirmAction::DeleteAccount(uuid) => {
+                app.cfg.accounts.retain(|a| a.uuid != uuid);
+                if app.cfg.selected_account_uuid.as_deref() == Some(uuid.as_str()) {
+                    app.cfg.selected_account_uuid =
+                        app.cfg.accounts.first().map(|a| a.uuid.clone());
+                }
+                app.mark_dirty();
+                app.log("账户已删除");
+                app.toast("账户已删除");
+            }
+            ConfirmAction::DeleteMod(path) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                match mods::delete(&path) {
+                    Ok(()) => {
+                        app.log(format!("已删除模组 {name}"));
+                        app.toast("模组已删除");
+                        app.refresh_mods();
+                    }
+                    Err(e) => {
+                        app.toast(format!("删除失败：{e}"));
+                        app.log_error(format!("删除模组失败：{e}"));
+                    }
+                }
+            }
+        }
+        app.confirm_action = None;
+        return;
+    }
+    app.dialog = Dialog::Confirm {
+        title,
+        text,
+        action,
+    };
+}
+
+fn mod_detail(app: &mut App, ctx: &egui::Context) {
+    let mut close = false;
+    let mut install = false;
+    let mut toggle_group: Option<usize> = None;
+    let mut select_version: Option<usize> = None;
+
+    let Some(detail) = &app.mod_detail else {
+        return;
+    };
+    let title = detail.title.clone();
+    let description = detail.description.clone();
+    let icon_key = detail.project_id.clone();
+    let groups = detail.groups.clone();
+    let expanded = detail.expanded.clone();
+    let selected_id = detail.selected.as_ref().map(|v| v.id.clone());
+    let loading = detail.loading;
+    let installing = detail.installing;
+    let status = detail.status.clone();
+
+    let (_, _) = widgets::modal(
+        ctx,
+        ModalSpec {
+            id: "dlg_mod_detail",
+            title: &title,
+            width: 900.0,
+            max_height: 640.0,
+            height: 600.0,
+        },
+        |ui| {
+            ui.horizontal_top(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
+                ui.painter().rect(
+                    r,
+                    egui::CornerRadius::same(7),
+                    Color32::from_rgb(0xe6, 0xf0, 0xf7),
+                    egui::Stroke::NONE,
+                    egui::StrokeKind::Inside,
+                );
+                if let Some(tex) = app.texture(&icon_key) {
+                    ui.painter().image(
+                        tex.id(),
+                        r.shrink(2.0),
+                        Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                ui.add_space(12.0);
+                ui.vertical(|ui| {
+                    widgets::galley(ui, &description, F_SMALL, MUTED, false, 720.0);
+                    widgets::galley(
+                        ui,
+                        "依赖项（required）会自动安装；本地已有的前置会跳过。",
+                        F_CAPTION,
+                        MUTED_SOFT,
+                        false,
+                        720.0,
+                    );
+                });
+            });
+            ui.add_space(10.0);
+
+            if loading {
+                widgets::galley(
+                    ui,
+                    "正在获取版本列表...",
+                    F_SMALL,
+                    MUTED,
+                    false,
+                    ui.available_width(),
+                );
+                return;
+            }
+            if groups.is_empty() {
+                widgets::note(ui, "没有可用的版本列表（可能是网络问题或项目已下架）。");
+                return;
+            }
+
+            ScrollArea::vertical()
+                .id_salt("mod_groups")
+                .max_height(360.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for (gi, group) in groups.iter().enumerate() {
+                        let open = expanded.get(gi).copied().unwrap_or(false);
+                        let header = format!(
+                            "{} Minecraft {}（{} 个版本）",
+                            if open { "▼" } else { "▶" },
+                            group.game_version,
+                            group.versions.len()
+                        );
+                        if widgets::button(
+                            ui,
+                            Btn::new(&header, if open { BtnKind::Primary } else { BtnKind::Secondary })
+                                .h(32.0)
+                                .w(ui.available_width() - 8.0),
+                        ) {
+                            toggle_group = Some(gi);
+                        }
+                        if open {
+                            ui.add_space(4.0);
+                            for (vi, version) in group.versions.iter().enumerate() {
+                                let selected = selected_id.as_deref() == Some(version.id.as_str());
+                                let label = format!(
+                                    "{}  ·  {}  ·  {}",
+                                    version.version_number,
+                                    version.version_type,
+                                    version.date_published.split('T').next().unwrap_or("")
+                                );
+                                let (resp, _) = widgets::list_row(ui, 38.0, selected, |ui| {
+                                    widgets::galley(
+                                        ui,
+                                        &version.name.clone(),
+                                        F_SMALL,
+                                        if selected { NAVY } else { INK },
+                                        selected,
+                                        300.0,
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        widgets::galley(ui, &label, F_CAPTION, MUTED_SOFT, false, f32::INFINITY);
+                                    });
+                                });
+                                if resp.clicked() {
+                                    select_version = Some(gi * 1000 + vi);
+                                }
+                                ui.add_space(3.0);
+                            }
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+            if !status.is_empty() {
+                ui.add_space(6.0);
+                widgets::galley(ui, &status, F_CAPTION, MUTED, false, ui.available_width());
+            }
+            if installing {
+                ui.add_space(4.0);
+                widgets::progress(ui, app.docker.progress, 6.0);
+            }
+        },
+        |ui| {
+            let has_selection = selected_id.is_some();
+            if widgets::button(
+                ui,
+                Btn::new(
+                    if installing {
+                        "安装中..."
+                    } else {
+                        "安装到实例"
+                    },
+                    BtnKind::Accent,
+                )
+                .h(40.0)
+                .w(150.0)
+                .enabled(has_selection && !installing),
+            ) {
+                install = true;
+            }
+            if widgets::button(ui, Btn::new("关闭", BtnKind::Secondary).h(40.0)) {
+                close = true;
+            }
+        },
+    );
+
+    if let Some(idx) = toggle_group {
+        if let Some(detail) = &mut app.mod_detail {
+            if let Some(v) = detail.expanded.get_mut(idx) {
+                *v = !*v;
+            }
+        }
+    }
+    if let Some(code) = select_version {
+        let (gi, vi) = (code / 1000, code % 1000);
+        if let Some(detail) = &mut app.mod_detail {
+            if let Some(group) = detail.groups.get(gi) {
+                if let Some(version) = group.versions.get(vi) {
+                    detail.selected = Some(version.clone());
+                }
+            }
+        }
+    }
+    if install {
+        download_page::install_selected_mod(app);
+    }
+    if close && !installing {
+        app.mod_detail = None;
+    }
+}

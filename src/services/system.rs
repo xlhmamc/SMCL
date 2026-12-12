@@ -1,0 +1,327 @@
+//! 系统相关：桌面集成、平台信息、实例目录命名与重命名。
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// 用系统默认程序打开 URL。
+pub fn open_url(url: &str) -> bool {
+    if url.trim().is_empty() {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(url).spawn().is_ok()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+}
+
+/// 在文件管理器中打开目录（不存在则先创建）。
+pub fn open_path(path: &Path) -> bool {
+    let _ = std::fs::create_dir_all(path);
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer").arg(path).spawn().is_ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(path).spawn().is_ok()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+}
+
+pub fn os_description() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        format!("Windows ({})", std::env::consts::ARCH)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        format!("macOS ({})", std::env::consts::ARCH)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut name = String::from("Linux");
+        if let Ok(text) = std::fs::read_to_string("/etc/os-release") {
+            if let Some(line) = text.lines().find(|l| l.starts_with("PRETTY_NAME=")) {
+                name = line
+                    .trim_start_matches("PRETTY_NAME=")
+                    .trim_matches('"')
+                    .to_owned();
+            }
+        }
+        format!("{name} ({})", std::env::consts::ARCH)
+    }
+}
+
+pub fn total_memory_gib() -> Option<f64> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb: f64 = rest
+                    .trim()
+                    .trim_end_matches(" kB")
+                    .trim()
+                    .parse()
+                    .ok()?;
+                return Some(kb / 1024.0 / 1024.0);
+            }
+        }
+        None
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        None
+    }
+}
+
+pub fn java_exe_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "java.exe"
+    } else {
+        "java"
+    }
+}
+
+pub fn format_timestamp() -> String {
+    chrono::Local::now().format("%H:%M:%S").to_string()
+}
+
+// ---------------- 实例命名 ----------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LoaderKind {
+    Vanilla,
+    Fabric,
+    Forge,
+}
+
+const MAX_NAME_LEN: usize = 64;
+
+fn reserved_windows(name: &str) -> bool {
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let stem = name.split('.').next().unwrap_or("").trim().to_uppercase();
+    RESERVED.contains(&stem.as_str())
+}
+
+/// 只校验名称本身（不检查目录冲突）。
+pub fn validate_name(name: &str, base_version: &str, kind: LoaderKind) -> Result<(), String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Ok(());
+    }
+    if n.chars().count() > MAX_NAME_LEN {
+        return Err(format!("实例名称不能超过 {MAX_NAME_LEN} 个字符。"));
+    }
+    if n == "." || n == ".." {
+        return Err("实例名称不能是 . 或 ..".to_owned());
+    }
+    if n.ends_with('.') || n.ends_with(' ') {
+        return Err("实例名称不能以点或空格结尾。".to_owned());
+    }
+    if n.starts_with('-') {
+        return Err("实例名称不能以 - 开头（会被误认为启动参数）。".to_owned());
+    }
+    if n.chars().any(|c| c.is_control()) {
+        return Err("实例名称不能包含控制字符。".to_owned());
+    }
+    if let Some(c) = n.chars().find(|c| "\\/:*?\"<>|".contains(*c)) {
+        return Err(format!("实例名称包含非法字符：{c}"));
+    }
+    if reserved_windows(n) {
+        return Err(format!("“{n}”是 Windows 保留设备名，请换一个实例名称。"));
+    }
+    if kind != LoaderKind::Vanilla && n.eq_ignore_ascii_case(base_version) {
+        return Err(format!(
+            "实例名称不能与基础游戏版本“{base_version}”相同，否则会覆盖原版版本目录。"
+        ));
+    }
+    Ok(())
+}
+
+/// 解析最终实例名：留空用默认名，并检查目录冲突是否可覆盖。
+pub fn resolve_instance_name(
+    requested: &str,
+    default_name: &str,
+    base_version: &str,
+    versions_root: &Path,
+    kind: LoaderKind,
+) -> Result<String, String> {
+    let candidate = requested.trim();
+    if candidate.is_empty() {
+        return Ok(default_name.to_owned());
+    }
+    validate_name(candidate, base_version, kind)?;
+
+    let target = versions_root.join(candidate);
+    if target.is_dir() && candidate != default_name {
+        if !can_overwrite(&target, candidate, base_version, kind) {
+            return Err(format!(
+                "实例名称已存在：versions/{candidate}（不是基于 Minecraft {base_version} 的同类实例）。请更换名称或先删除该实例。"
+            ));
+        }
+    }
+    Ok(candidate.to_owned())
+}
+
+fn can_overwrite(dir: &Path, name: &str, base_version: &str, kind: LoaderKind) -> bool {
+    let json_path = dir.join(format!("{name}.json"));
+    let Ok(text) = std::fs::read_to_string(json_path) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let inherits = v.get("inheritsFrom").and_then(|x| x.as_str()).unwrap_or("");
+    if !inherits.eq_ignore_ascii_case(base_version) {
+        return false;
+    }
+    let mut fabric = false;
+    let mut forge = false;
+    let mut quilt = false;
+    if let Some(libs) = v.get("libraries").and_then(|l| l.as_array()) {
+        for lib in libs {
+            let name = lib.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            if name.starts_with("net.fabricmc:fabric-loader:") {
+                fabric = true;
+            } else if name.starts_with("net.minecraftforge:") || name.starts_with("net.neoforged:") {
+                forge = true;
+            } else if name.starts_with("org.quiltmc:quilt-loader:") {
+                quilt = true;
+            }
+        }
+    }
+    match kind {
+        LoaderKind::Fabric => fabric,
+        LoaderKind::Forge => forge,
+        LoaderKind::Vanilla => !fabric && !forge && !quilt,
+    }
+}
+
+/// 原版别名实例：只写一个 inheritsFrom 的最小 JSON，复用基础版本的文件。
+pub fn create_vanilla_alias(
+    versions_root: &Path,
+    base_version: &str,
+    alias: &str,
+) -> Result<(), String> {
+    let dir = versions_root.join(alias);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建实例目录失败: {e}"))?;
+    let json = serde_json::json!({ "id": alias, "inheritsFrom": base_version });
+    let text = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(format!("{alias}.json")), text)
+        .map_err(|e| format!("写入版本 JSON 失败: {e}"))
+}
+
+/// 重命名实例目录（JSON 内 id 同步改写）。
+pub fn rename_version_dir(versions_root: &Path, old: &str, new: &str) -> Result<(), String> {
+    if old == new {
+        return Ok(());
+    }
+    let old_dir = versions_root.join(old);
+    let new_dir = versions_root.join(new);
+    if !old_dir.is_dir() {
+        return Err(format!("未找到要重命名的实例目录：versions/{old}"));
+    }
+    if new_dir.exists() {
+        return Err(format!("目标实例名已存在：versions/{new}"));
+    }
+
+    let old_json = old_dir.join(format!("{old}.json"));
+    let new_json = old_dir.join(format!("{new}.json"));
+    let old_jar = old_dir.join(format!("{old}.jar"));
+    let new_jar = old_dir.join(format!("{new}.jar"));
+
+    let mut json_renamed = false;
+    let mut jar_renamed = false;
+
+    let result = (|| -> Result<(), String> {
+        if old_json.exists() {
+            std::fs::rename(&old_json, &new_json).map_err(|e| e.to_string())?;
+            json_renamed = true;
+            if let Ok(text) = std::fs::read_to_string(&new_json) {
+                if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    v["id"] = serde_json::Value::String(new.to_owned());
+                    if let Ok(out) = serde_json::to_string_pretty(&v) {
+                        let _ = std::fs::write(&new_json, out);
+                    }
+                }
+            }
+        }
+        if old_jar.exists() {
+            std::fs::rename(&old_jar, &new_jar).map_err(|e| e.to_string())?;
+            jar_renamed = true;
+        }
+        std::fs::rename(&old_dir, &new_dir).map_err(|e| e.to_string())
+    })();
+
+    if result.is_err() {
+        if json_renamed && new_json.exists() && !old_json.exists() {
+            let _ = std::fs::rename(&new_json, &old_json);
+        }
+        if jar_renamed && new_jar.exists() && !old_jar.exists() {
+            let _ = std::fs::rename(&new_jar, &old_jar);
+        }
+    }
+    result
+}
+
+pub fn list_version_dirs(versions_root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(versions_root) {
+        for e in entries.flatten() {
+            if e.path().is_dir() {
+                if let Some(name) = e.file_name().to_str() {
+                    out.push(name.to_owned());
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+pub fn read_inherits_from(json_path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(json_path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get("inheritsFrom")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_owned())
+}
+
+/// 从实例 JSON 推断基础版本（用于 Java 版本范围与 Modrinth 查询）。
+pub fn base_version_of(minecraft_root: &str, instance: &str) -> Option<String> {
+    let path = PathBuf::from(minecraft_root)
+        .join("versions")
+        .join(instance)
+        .join(format!("{instance}.json"));
+    read_inherits_from(&path).or_else(|| Some(instance.to_owned()))
+}
