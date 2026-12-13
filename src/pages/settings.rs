@@ -348,7 +348,8 @@ fn launcher(app: &mut App, ui: &mut Ui) {
         }
         widgets::hint_wrapped(
             ui,
-            "蓝盘 + 双弧环 + 四枚三角碎片，按 ba-click-fx 的寿命与曲线绘制；关闭后立即清空。",
+            "蓝盘 + 双弧环 + 四枚三角碎片，以及跟随指针的 300 ms 拖尾；\
+             参数取自 ba-click-fx，关闭后立即清空。",
         );
         ui.add_space(4.0);
         let mut reduce = app.cfg.reduce_motion;

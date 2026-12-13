@@ -28,6 +28,15 @@ const SHARD_COUNT: usize = 4;
 const SHARD_LIFE_MIN: f64 = 600.0;
 const SHARD_LIFE_MAX: f64 = 700.0;
 const SHARD_RADIUS: f32 = 0.3 * SHARD_UNIT;
+
+// 整体尺寸系数：上游按 1080p 全屏游戏画面给的半径，桌面窗口里偏大，统一缩到 70%
+const SIZE_SCALE: f32 = 0.70;
+
+// 拖尾（TrailRenderer）：300 ms、几何带宽 2.7px、最小顶点间距 5.4px、外发光 9px
+const TRAIL_MS: f64 = 300.0;
+const TRAIL_WIDTH: f32 = 2.7;
+const TRAIL_MIN_DIST: f32 = 5.4;
+const TRAIL_GLOW: f32 = 9.0;
 const SHARD_SPEED_MIN: f32 = 0.3 * SHARD_UNIT;
 const SHARD_SPEED_MAX: f32 = 0.4 * SHARD_UNIT;
 const SHARD_SIZE_MIN: f32 = 0.1 * SHARD_UNIT;
@@ -120,10 +129,181 @@ struct Burst {
     shards: Vec<Shard>,
 }
 
+/// 世界尺寸换算系数：按窗口高度缩放后再乘整体尺寸系数。
+pub fn ui_scale(screen_h: f32) -> f32 {
+    (screen_h / REFERENCE_HEIGHT).clamp(0.6, 1.15) * SIZE_SCALE
+}
+
+/// 鼠标拖尾：按 TrailRenderer 的参数保存 300 ms 内的轨迹点。
+#[derive(Default)]
+pub struct Trail {
+    points: Vec<(f64, Pos2)>,
+}
+
+impl Trail {
+    /// 仅在移动超过 `minVertexDistance` 时记录新点（对应 TrailRenderer 的抽点规则）。
+    pub fn push(&mut self, time: f64, pos: Pos2, min_dist: f32) {
+        let add = match self.points.last() {
+            Some((_, p)) => p.distance(pos) >= min_dist,
+            None => true,
+        };
+        if add {
+            self.points.push((time, pos));
+        }
+    }
+
+    pub fn tick(&mut self, time: f64) {
+        let life = TRAIL_MS / 1000.0;
+        self.points.retain(|(t, _)| time - t < life);
+        if self.points.len() > 256 {
+            let drop = self.points.len() - 256;
+            self.points.drain(0..drop);
+        }
+    }
+
+    pub fn is_alive(&self, time: f64) -> bool {
+        self.points
+            .last()
+            .is_some_and(|(t, _)| time - t < TRAIL_MS / 1000.0)
+    }
+
+    pub fn clear(&mut self) {
+        self.points.clear();
+    }
+
+    fn draw(&self, painter: &Painter, time: f64, scale: f32, strength: f32) {
+        if self.points.len() < 2 {
+            return;
+        }
+        // s = 0 最旧 → 1 最新；顺序反过来画（旧点在先）
+        let life = TRAIL_MS / 1000.0;
+        let pts: Vec<(f32, Pos2)> = self
+            .points
+            .iter()
+            .map(|(t, p)| ((1.0 - (time - t) / life) as f32, *p))
+            .filter(|(s, _)| *s > 0.02) // 已完全透明的旧点不必再构造几何
+            .collect();
+        if pts.len() < 2 {
+            return;
+        }
+        // 桌面窗口下 2.7px 会缩到 1px 出头，自定义 mesh 没有 AA 会显得断续，
+        // 这里给一个最小可见宽度并用多层软边过渡。
+        let w = (TRAIL_WIDTH * scale).max(2.6);
+        // 外发光（outerGlowWidth 9px 的 Bloom 近似）先画，再叠亮芯
+        let half = |s: f32| w * 0.5 * (0.30 + 0.70 * smoothstep(0.35, 1.0, s));
+        let strength = strength.clamp(0.0, 1.0);
+        let paint = |k: f32, a: f32, white: bool| {
+            let mesh = ribbon_aa(&pts, |s| half(s) * k, |s| {
+                let c = if white {
+                    Color32::from_rgb(0xdc, 0xf2, 255)
+                } else {
+                    trail_color(s)
+                };
+                alpha(c, trail_alpha(s) * a * strength)
+            });
+            painter.add(Shape::mesh(mesh));
+        };
+        // outerGlowWidth 9px 的 Bloom 近似 → 主带 → 白色亮芯
+        paint(TRAIL_GLOW / TRAIL_WIDTH, 0.14, false);
+        paint(2.4, 0.22, false);
+        paint(1.0, 0.92, false);
+        paint(0.34, 0.45, true);
+    }
+}
+
+/// 纵向覆盖包络（coverageLongitudinalKeys + textureLongitudinalKeys 的合并近似）：
+/// 最旧的 25% 完全透明，之后 smootherstep 升到满强度。
+fn trail_alpha(s: f32) -> f32 {
+    if s <= 0.2485 {
+        return 0.0;
+    }
+    let t = ((s - 0.2485) / (0.81 - 0.2485)).clamp(0.0, 1.0);
+    let e = t * t * t * (t * (t * 6.0 - 15.0) + 10.0); // smootherstep
+    e
+}
+
+/// 颜色渐变：旧端近透明黑蓝 → 新端 #00A8FF（上游 gradient 的线性值转 sRGB）
+fn trail_color(s: f32) -> Color32 {
+    let keys: [(f32, (f32, f32, f32)); 3] = [
+        (0.0, (0x0a as f32, 0x2a as f32, 0x45 as f32)),
+        (0.58, (0x1f as f32, 0x6f as f32, 0xa8 as f32)),
+        (0.98, (0x00 as f32, 0xa8 as f32, 0xff as f32)),
+    ];
+    if s <= keys[0].0 {
+        let (r, g, b) = keys[0].1;
+        return Color32::from_rgb(r as u8, g as u8, b as u8);
+    }
+    for w in keys.windows(2) {
+        let (t0, c0) = w[0];
+        let (t1, c1) = w[1];
+        if s <= t1 {
+            let k = ((s - t0) / (t1 - t0)).clamp(0.0, 1.0);
+            return Color32::from_rgb(
+                (c0.0 + (c1.0 - c0.0) * k) as u8,
+                (c0.1 + (c1.1 - c0.1) * k) as u8,
+                (c0.2 + (c1.2 - c0.2) * k) as u8,
+            );
+        }
+    }
+    let (r, g, b) = keys[2].1;
+    Color32::from_rgb(r as u8, g as u8, b as u8)
+}
+
+/// 带 1px 羽化边的 ribbon：每点 4 个顶点（外左 / 左 / 右 / 外右），
+/// 外侧 alpha 为 0，中间为实体，从而在自绘 mesh 上获得抗锯齿边缘。
+fn ribbon_aa(
+    pts: &[(f32, Pos2)],
+    half_at: impl Fn(f32) -> f32,
+    color_at: impl Fn(f32) -> Color32,
+) -> Mesh {
+    let mut mesh = Mesh::default();
+    let n = pts.len();
+    const FEATHER: f32 = 1.4;
+    let mut lanes: Vec<[Pos2; 4]> = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = pts[i.saturating_sub(1)].1;
+        let next = pts[(i + 1).min(n - 1)].1;
+        let dir = (next - prev).normalized();
+        let nrm = Vec2::new(-dir.y, dir.x);
+        let h = half_at(pts[i].0).max(0.35);
+        let p = pts[i].1;
+        lanes.push([
+            p + nrm * (h + FEATHER),
+            p + nrm * h,
+            p - nrm * h,
+            p - nrm * (h + FEATHER),
+        ]);
+    }
+    for (i, lane) in lanes.iter().enumerate() {
+        let c = color_at(pts[i].0);
+        let clear = alpha(c, 0.0);
+        mesh.colored_vertex(lane[0], clear);
+        mesh.colored_vertex(lane[1], c);
+        mesh.colored_vertex(lane[2], c);
+        mesh.colored_vertex(lane[3], clear);
+    }
+    for i in 0..n.saturating_sub(1) {
+        let a = (i * 4) as u32;
+        for k in 0..3u32 {
+            mesh.add_triangle(a + k, a + k + 1, a + 4 + k);
+            mesh.add_triangle(a + k + 1, a + 5 + k, a + 4 + k);
+        }
+    }
+    mesh
+}
+
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// 全局点击光效状态。挂在 App 中，绘制在 Tooltip 图层（位于所有弹窗之上）。
 #[derive(Default)]
 pub struct ClickFx {
     bursts: Vec<Burst>,
+    trail: Trail,
+    /// 拖尾强度：按住左键时 1.0，仅悬停移动时 0.5
+    trail_strength: f32,
 }
 
 impl ClickFx {
@@ -166,27 +346,42 @@ impl ClickFx {
         });
     }
 
+    /// 拖尾：移动时逐点累积；按紧左键时更亮。
+    pub fn trail_push(&mut self, time: f64, pos: Pos2, scale: f32, pressed: bool) {
+        self.trail_strength = if pressed { 1.0 } else { 0.5 };
+        self.trail.push(time, pos, TRAIL_MIN_DIST * scale);
+    }
+
+    pub fn trail_tick(&mut self, time: f64) {
+        self.trail.tick(time);
+    }
+
     pub fn is_alive(&self, time: f64) -> bool {
-        self.bursts
-            .iter()
-            .any(|b| time - b.born < (SHARD_LIFE_MAX + 50.0) / 1000.0)
+        self.trail.is_alive(time)
+            || self
+                .bursts
+                .iter()
+                .any(|b| time - b.born < (SHARD_LIFE_MAX + 50.0) / 1000.0)
     }
 
     pub fn clear(&mut self) {
         self.bursts.clear();
+        self.trail.clear();
     }
 
     pub fn tick(&mut self, time: f64) {
         self.bursts
             .retain(|b| time - b.born < (SHARD_LIFE_MAX + 50.0) / 1000.0);
+        self.trail.tick(time);
     }
 
     pub fn draw(&self, ctx: &egui::Context, time: f64, screen_h: f32) {
-        if self.bursts.is_empty() {
+        if self.bursts.is_empty() && self.trail.points.is_empty() {
             return;
         }
-        let scale = (screen_h / REFERENCE_HEIGHT).clamp(0.6, 1.15);
+        let scale = ui_scale(screen_h);
         let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("ba_click_fx")));
+        self.trail.draw(&painter, time, scale, self.trail_strength.max(0.5));
         for burst in &self.bursts {
             let age = time - burst.born;
             draw_disk(&painter, burst, age, scale);

@@ -1780,12 +1780,18 @@ impl App {
         }
     }
 
-    /// 收集窗口内任意位置的鼠标左键按下，触发点击光效。
+    /// 收集窗口内任意位置的鼠标左键按下（点击光效）与按住移动（拖尾）。
     fn collect_clicks(&mut self, ctx: &egui::Context) {
         if !self.cfg.click_effect || self.cfg.reduce_motion {
             return;
         }
         let time = ctx.input(|i| i.time);
+        let scale = crate::fx::ui_scale(ctx.content_rect().height());
+        // 指针移动即累计拖尾采样点（按紧左键时更亮，对应上游的 swipe）
+        if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
+            let pressed = ctx.input(|i| i.pointer.primary_down());
+            self.fx.trail_push(time, pos, scale, pressed);
+        }
         let mut points: Vec<Pos2> = Vec::new();
         ctx.input(|i| {
             for event in &i.events {
