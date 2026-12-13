@@ -17,6 +17,7 @@ pub mod mods;
 pub mod nbt;
 pub mod script;
 pub mod system;
+pub mod update;
 pub mod updates;
 pub mod version;
 pub mod worlds;

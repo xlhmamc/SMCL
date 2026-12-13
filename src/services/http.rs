@@ -1,42 +1,132 @@
 //! HTTP 访问层：单一 ureq Agent（rustls + ring）、镜像源改写、超时与错误归一化。
 
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub static USER_AGENT: &str = "SMCL/0.2 (Minecraft Launcher; +https://github.com/xlhmamc/SMCL)";
 
-fn agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        // rustls 需要显式安装 CryptoProvider（不引入 aws-lc-rs）
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let cfg = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(600)))
-            .timeout_connect(Some(Duration::from_secs(20)))
-            // 单次读取超时：镜像偶发挂起时尽快失败并重试，而不是拖住整批下载
-            .timeout_per_read(Some(Duration::from_secs(45)))
-            .user_agent(USER_AGENT)
-            .build();
-        cfg.into()
-    })
+/// 代理地址（空 = 不使用）。设置变更时重建连接池。
+static PROXY: OnceLock<Mutex<String>> = OnceLock::new();
+/// 下载限速（字节/秒，0 = 不限）。
+static SPEED_LIMIT: AtomicU64 = AtomicU64::new(0);
+
+struct Agents {
+    proxy: String,
+    general: ureq::Agent,
+    api: ureq::Agent,
 }
 
-/// API 专用 agent：短超时，避免偶发连接挂起把界面拖住。
-fn api_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        let cfg = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(25)))
-            .timeout_connect(Some(Duration::from_secs(12)))
-            .timeout_per_read(Some(Duration::from_secs(20)))
-            .user_agent(USER_AGENT)
-            .build();
-        cfg.into()
-    })
+fn proxy_slot() -> &'static Mutex<String> {
+    PROXY.get_or_init(|| Mutex::new(String::new()))
+}
+
+fn build_agents(proxy: &str) -> Agents {
+    // rustls 需要显式安装 CryptoProvider（不引入 aws-lc-rs）
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let proxy_obj = if proxy.trim().is_empty() {
+        None
+    } else {
+        ureq::Proxy::new(proxy.trim()).ok()
+    };
+
+    let general = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(600)))
+        .timeout_connect(Some(Duration::from_secs(20)))
+        // 单次读取超时：镜像偶发挂起时尽快失败并重试，而不是拖住整批下载
+        .timeout_per_read(Some(Duration::from_secs(45)))
+        .proxy(proxy_obj.clone())
+        .user_agent(USER_AGENT)
+        .build()
+        .into();
+
+    let api = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(25)))
+        .timeout_connect(Some(Duration::from_secs(12)))
+        .timeout_per_read(Some(Duration::from_secs(20)))
+        .proxy(proxy_obj)
+        .user_agent(USER_AGENT)
+        .build()
+        .into();
+
+    Agents {
+        proxy: proxy.to_owned(),
+        general,
+        api,
+    }
+}
+
+static AGENTS: OnceLock<Mutex<Arc<Agents>>> = OnceLock::new();
+
+fn agents_slot() -> &'static Mutex<Arc<Agents>> {
+    AGENTS.get_or_init(|| Mutex::new(Arc::new(build_agents(""))))
+}
+
+fn agents() -> Arc<Agents> {
+    let proxy = proxy_slot().lock().map(|p| p.clone()).unwrap_or_default();
+    let mut slot = match agents_slot().lock() {
+        Ok(s) => s,
+        Err(e) => e.into_inner(),
+    };
+    if slot.proxy != proxy {
+        *slot = Arc::new(build_agents(&proxy));
+    }
+    slot.clone()
+}
+
+/// 返回 agent 的共享句柄（连同 Arc 一起保留连接池）
+fn agent_pair() -> (Arc<ureq::Agent>, Arc<ureq::Agent>) {
+    let a = agents();
+    (Arc::new(a.general.clone()), Arc::new(a.api.clone()))
+}
+
+/// 应用网络设置（代理与限速）。可在运行期多次调用。
+pub fn configure(proxy: &str, speed_limit_kbps: i32) {
+    if let Ok(mut p) = proxy_slot().lock() {
+        *p = proxy.trim().to_owned();
+    }
+    let bps = if speed_limit_kbps > 0 {
+        speed_limit_kbps as u64 * 1024
+    } else {
+        0
+    };
+    SPEED_LIMIT.store(bps, Ordering::Relaxed);
+    // 触发一次重建
+    let _ = agents();
+}
+
+/// 下载限速器：按累计字节数补齐应消耗的时间。
+struct Throttle {
+    limit: u64,
+    started: Instant,
+    total: u64,
+}
+
+impl Throttle {
+    fn new() -> Self {
+        Self {
+            limit: SPEED_LIMIT.load(Ordering::Relaxed),
+            started: Instant::now(),
+            total: 0,
+        }
+    }
+
+    fn account(&mut self, bytes: usize) {
+        if self.limit == 0 {
+            return;
+        }
+        self.total += bytes as u64;
+        let expected = Duration::from_secs_f64(self.total as f64 / self.limit as f64);
+        let elapsed = self.started.elapsed();
+        if expected > elapsed {
+            std::thread::sleep(expected - elapsed);
+        }
+    }
 }
 
 pub fn get_json_quick(url: &str) -> Result<serde_json::Value, String> {
-    let resp = api_agent()
+    let (_, api_agent) = agent_pair();
+    let resp = api_agent
         .get(url)
         .call()
         .map_err(|e| format!("{url}: {e}"))?;
@@ -48,7 +138,8 @@ pub fn get_json_quick(url: &str) -> Result<serde_json::Value, String> {
 }
 
 pub fn post_json_quick(url: &str, body: &str) -> Result<String, String> {
-    let resp = api_agent()
+    let (_, api_agent) = agent_pair();
+    let resp = api_agent
         .post(url)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
@@ -60,14 +151,16 @@ pub fn post_json_quick(url: &str, body: &str) -> Result<String, String> {
 }
 
 pub fn get_string(url: &str) -> Result<String, String> {
-    let resp = agent().get(url).call().map_err(|e| format!("{url}: {e}"))?;
+    let (agent, _) = agent_pair();
+    let resp = agent.get(url).call().map_err(|e| format!("{url}: {e}"))?;
     resp.into_body()
         .read_to_string()
         .map_err(|e| format!("{url}: {e}"))
 }
 
 pub fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let resp = agent().get(url).call().map_err(|e| format!("{url}: {e}"))?;
+    let (agent, _) = agent_pair();
+    let resp = agent.get(url).call().map_err(|e| format!("{url}: {e}"))?;
     resp.into_body()
         .with_config()
         .limit(512_u64 * 1024 * 1024)
@@ -76,7 +169,8 @@ pub fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn post_json(url: &str, body: &str) -> Result<String, String> {
-    let resp = agent()
+    let (agent, _) = agent_pair();
+    let resp = agent
         .post(url)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
@@ -95,7 +189,8 @@ pub fn get_json(url: &str) -> Result<serde_json::Value, String> {
 /// 下载到文件（流式，边读边写，避免几十 MB 的客户端 Jar 全量驻留内存）。
 pub fn download_to_file(url: &str, path: &std::path::Path) -> Result<u64, String> {
     use std::io::{Read, Write};
-    let resp = agent().get(url).call().map_err(|e| format!("{url}: {e}"))?;
+    let (agent, _) = agent_pair();
+    let resp = agent.get(url).call().map_err(|e| format!("{url}: {e}"))?;
     let mut body = resp.into_body().into_reader();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败 {dir:?}: {e}"))?;
@@ -104,6 +199,7 @@ pub fn download_to_file(url: &str, path: &std::path::Path) -> Result<u64, String
     let mut file = std::fs::File::create(&tmp).map_err(|e| format!("创建文件失败 {tmp:?}: {e}"))?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
+    let mut throttle = Throttle::new();
     loop {
         let n = body.read(&mut buf).map_err(|e| format!("读取响应失败: {e}"))?;
         if n == 0 {
@@ -112,6 +208,7 @@ pub fn download_to_file(url: &str, path: &std::path::Path) -> Result<u64, String
         file.write_all(&buf[..n])
             .map_err(|e| format!("写入失败 {tmp:?}: {e}"))?;
         total += n as u64;
+        throttle.account(n);
     }
     drop(file);
     std::fs::rename(&tmp, path).map_err(|e| format!("重命名失败 {tmp:?}: {e}"))?;

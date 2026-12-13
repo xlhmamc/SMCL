@@ -98,6 +98,34 @@ pub struct LauncherConfig {
     pub window_width: f32,
     #[serde(rename = "WindowHeight")]
     pub window_height: f32,
+
+    // ---- 网络与下载 ----
+    /// 版本清单来源：-1 跟随下载源，0 BMCLAPI，1 MCBBS，2 官方
+    #[serde(rename = "ManifestSourceIndex")]
+    pub manifest_source_index: i32,
+    /// 下载限速 KB/s，0 = 不限
+    #[serde(rename = "DownloadSpeedLimit")]
+    pub download_speed_limit: i32,
+    /// HTTP 代理，例如 http://127.0.0.1:7890；空 = 不使用代理
+    #[serde(rename = "ProxyUrl")]
+    pub proxy_url: String,
+
+    // ---- 启动与界面 ----
+    /// 切换实例时按推荐版本自动选择 Java
+    #[serde(rename = "AutoSelectJava")]
+    pub auto_select_java: bool,
+    /// 界面缩放（0.8 ~ 1.5）
+    #[serde(rename = "UiScale")]
+    pub ui_scale: f32,
+    /// 控制台保留的最大行数
+    #[serde(rename = "LogLines")]
+    pub log_lines: i32,
+    /// 日志文件保留天数（0 = 永久）
+    #[serde(rename = "LogRetentionDays")]
+    pub log_retention_days: i32,
+    /// 启动时检查启动器更新（GitHub Release）
+    #[serde(rename = "CheckLauncherUpdate")]
+    pub check_launcher_update: bool,
 }
 
 impl Default for LauncherConfig {
@@ -121,6 +149,14 @@ impl Default for LauncherConfig {
             reduce_motion: false,
             window_width: 1180.0,
             window_height: 780.0,
+            manifest_source_index: -1,
+            download_speed_limit: 0,
+            proxy_url: String::new(),
+            auto_select_java: true,
+            ui_scale: 1.0,
+            log_lines: 2000,
+            log_retention_days: 7,
+            check_launcher_update: true,
         }
     }
 }
@@ -129,6 +165,15 @@ impl LauncherConfig {
     /// 生效内存（MB）：非法值回落到 4096。
     pub fn memory_mb(&self) -> i64 {
         self.max_memory.trim().parse::<i64>().unwrap_or(4096).max(512)
+    }
+
+    /// 版本清单实际使用的来源索引。
+    pub fn manifest_source(&self) -> i32 {
+        if self.manifest_source_index < 0 {
+            self.download_source_index
+        } else {
+            self.manifest_source_index
+        }
     }
 
     pub fn threads(&self) -> usize {

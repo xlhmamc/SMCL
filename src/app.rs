@@ -111,6 +111,8 @@ pub enum Dialog {
         text: String,
         action: ConfirmAction,
     },
+    /// 启动命令预览（只读，可复制）
+    LaunchPreview(String),
     /// 导入整合包：目录 + 路径输入 + 扫描到的 .mrpack
     ImportPack {
         dir: String,
@@ -292,6 +294,7 @@ pub enum Event {
     Resources(Vec<crate::services::mods::ModEntry>, Vec<crate::services::mods::ModEntry>),
     InstanceDeleted(Result<String, String>),
     SpeedTest(Vec<Option<u128>>),
+    UpdateChecked(Result<Option<crate::services::update::UpdateInfo>, String>),
     LoginOk(String, String, String, String),
     LoginFailed(String),
 }
@@ -351,6 +354,10 @@ pub struct App {
     /// 下载速度测试结果（顺序同下载源索引）
     pub speed_results: Vec<Option<u128>>,
     pub speed_testing: bool,
+    /// 启动器更新检查结果
+    pub update_info: Option<crate::services::update::UpdateInfo>,
+    pub update_checked: bool,
+    pub update_checking: bool,
 }
 
 impl App {
@@ -406,6 +413,9 @@ impl App {
             java_dl_status: String::new(),
             speed_results: vec![None; 3],
             speed_testing: false,
+            update_info: None,
+            update_checked: false,
+            update_checking: false,
         };
 
         app.log_line(LogLine::launcher("Okaerinasai, Sensei!"));
@@ -420,11 +430,19 @@ impl App {
             config::service_log_path().display()
         )));
 
+        // 网络设置（代理 / 限速）与界面缩放
+        crate::services::http::configure(&app.cfg.proxy_url, app.cfg.download_speed_limit);
+        cc.egui_ctx.set_zoom_factor(app.cfg.ui_scale.clamp(0.8, 1.6));
+        app.purge_old_logs();
+
         app.refresh_java();
         app.refresh_versions();
         app.ensure_instance_loaded();
         if app.cfg.auto_check_updates {
             app.load_manifest();
+        }
+        if app.cfg.check_launcher_update {
+            app.check_update();
         }
 
         // 开发/截图定位用：SMCL_START_PAGE=download|download-mods|download-java|
@@ -573,7 +591,7 @@ impl App {
     }
 
     pub fn load_manifest(&mut self) {
-        let source = self.cfg.download_source_index;
+        let source = self.cfg.manifest_source();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let result = crate::services::download::fetch_manifest(source).map(|mut list| {
@@ -1016,6 +1034,149 @@ impl App {
         });
     }
 
+    /// 预览当前实例的启动命令（复用与真正启动一致的参数构建）。
+    pub fn preview_launch_command(&mut self) {
+        let Some(instance) = self.selected_version.clone() else {
+            self.toast("请先选择一个实例");
+            return;
+        };
+        let Some(account) = self.cfg.selected_account().cloned() else {
+            self.toast("请先选择一个账户");
+            return;
+        };
+        let java = self
+            .cfg
+            .selected_java_path
+            .clone()
+            .unwrap_or_else(|| "java".to_owned());
+        let req = crate::services::launch::LaunchRequest {
+            cfg: self.cfg.clone(),
+            instance_cfg: self.inst.cfg.clone(),
+            account,
+            instance,
+            java,
+        };
+        let mut lines = Vec::new();
+        match crate::services::launch::build(req, &mut lines) {
+            Ok(plan) => {
+                let mut text = String::new();
+                text.push_str(&plan.java);
+                text.push('\n');
+                for arg in &plan.args {
+                    text.push_str("  ");
+                    text.push_str(arg);
+                    text.push('\n');
+                }
+                for l in lines {
+                    if l.level == crate::services::log::LogLevel::Error {
+                        self.log_line(l);
+                    }
+                }
+                self.dialog = Dialog::LaunchPreview(text);
+            }
+            Err(e) => {
+                self.toast(format!("无法构建启动命令：{e}"));
+                self.log_error(format!("预览启动命令失败：{e}"));
+            }
+        }
+    }
+
+    /// 检查启动器是否有新版本（GitHub Release）。
+    pub fn check_update(&mut self) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.log("正在检查启动器更新...");
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::services::update::check();
+            crate::app::emit(&tx, Event::UpdateChecked(result));
+        });
+    }
+
+    /// 按保留天数清理日志文件。
+    pub fn purge_old_logs(&self) {
+        let days = self.cfg.log_retention_days;
+        if days <= 0 {
+            return;
+        }
+        let now = std::time::SystemTime::now();
+        for dir in [
+            crate::services::config::log_dir(),
+            crate::services::config::base_dir(),
+        ] {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let path = e.path();
+                let is_log = path
+                    .extension()
+                    .map(|x| x == "log" || x == "old")
+                    .unwrap_or(false)
+                    || path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().ends_with(".log.old"))
+                        .unwrap_or(false);
+                if !is_log {
+                    continue;
+                }
+                let Ok(meta) = e.metadata() else { continue };
+                let Ok(modified) = meta.modified() else {
+                    continue;
+                };
+                let age = now
+                    .duration_since(modified)
+                    .map(|d| d.as_secs() / 86_400)
+                    .unwrap_or(0);
+                if age > days as u64 {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    /// 按实例推荐版本，从已扫描/已下载的 Java 里自动选一个。
+    pub fn auto_pick_java(&mut self, instance: &str) {
+        if !self.cfg.auto_select_java || self.java_list.is_empty() {
+            return;
+        }
+        let (min, max, rec) = crate::services::java::java_range(&self.cfg.minecraft_root, instance);
+        let current_major = self
+            .cfg
+            .selected_java_path
+            .as_ref()
+            .and_then(|p| self.java_list.iter().find(|j| &j.path == p))
+            .map(|j| crate::services::java::major_version(&j.version))
+            .unwrap_or(0);
+        if current_major >= min && current_major <= max {
+            return;
+        }
+        // 优先推荐版本，其次落在区间内的最新版本
+        let mut best: Option<(String, String)> = None;
+        let mut best_score = i32::MIN;
+        for j in &self.java_list {
+            let major = crate::services::java::major_version(&j.version);
+            if major < min || major > max {
+                continue;
+            }
+            let score = if major == rec { 1000 } else { major };
+            if score > best_score {
+                best_score = score;
+                best = Some((j.path.clone(), j.version.clone()));
+            }
+        }
+        if let Some((path, version)) = best {
+            self.cfg.selected_java_path = Some(path.clone());
+            self.java_input = path;
+            self.mark_dirty();
+            self.log(format!(
+                "已按实例 {instance} 自动选择 Java {version}（推荐 {rec}）"
+            ));
+        }
+    }
+
     /// 下载源测速：并行拉取版本清单，记录耗时。
     pub fn run_speed_test(&mut self) {
         if self.speed_testing {
@@ -1054,6 +1215,7 @@ impl App {
             self.inst.cfg = config::load_instance_config(&self.cfg.minecraft_root, &name);
             self.refresh_mods();
             self.load_instance_resources();
+            self.auto_pick_java(&name);
             if let Some(java) = &self.cfg.selected_java_path {
                 let ver = self
                     .java_list
@@ -1531,6 +1693,28 @@ impl App {
                             self.log(format!("下载源测速完成，最快：{name}（{ms} ms）"));
                         }
                         None => self.toast("测速失败，请检查网络"),
+                    }
+                }
+                Event::UpdateChecked(result) => {
+                    self.update_checking = false;
+                    self.update_checked = true;
+                    match result {
+                        Ok(Some(info)) => {
+                            self.log(format!(
+                                "发现新版本 v{}（当前 v{}）",
+                                info.version,
+                                env!("CARGO_PKG_VERSION")
+                            ));
+                            self.toast(format!("发现新版本 v{}", info.version));
+                            self.update_info = Some(info);
+                        }
+                        Ok(None) => {
+                            self.log("启动器已是最新版本");
+                            self.update_info = None;
+                        }
+                        Err(e) => {
+                            self.log_error(format!("检查启动器更新失败：{e}"));
+                        }
                     }
                 }
                 Event::Toast(msg) => self.toast(msg),

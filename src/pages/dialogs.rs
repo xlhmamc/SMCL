@@ -11,7 +11,7 @@ use crate::app::{App, ConfirmAction, Dialog, LoginForm};
 use crate::pages::{accounts, download as download_page};
 use crate::services::{mods, system};
 use crate::theme::*;
-use crate::widgets::{self, Btn, BtnKind, ModalResult, ModalSpec};
+use crate::widgets::{self, Btn, BtnKind, Icon, ModalResult, ModalSpec};
 
 pub fn ui(app: &mut App, ctx: &egui::Context) {
     if app.mod_detail.is_some() {
@@ -36,6 +36,7 @@ pub fn ui(app: &mut App, ctx: &egui::Context) {
             error,
             busy,
         } => import_pack(app, ctx, dir, path, error, busy),
+        Dialog::LaunchPreview(command) => launch_preview(app, ctx, command),
         Dialog::ModDetail => {}
     }
 }
@@ -799,4 +800,68 @@ fn import_pack(
         error,
         busy,
     };
+}
+
+/// 启动命令预览：只读等宽文本 + 复制。
+fn launch_preview(app: &mut App, ctx: &egui::Context, command: String) {
+    let mut close = false;
+    let mut copy = false;
+    let (modal_result, _) = widgets::modal(
+        ctx,
+        ModalSpec {
+            id: "dlg_launch_preview",
+            title: "启动命令预览",
+            width: 860.0,
+            max_height: 560.0,
+            height: 480.0,
+        },
+        |ui| {
+            widgets::hint_wrapped(
+                ui,
+                "这是本次启动将执行的完整命令（含 JVM 参数、classpath 与游戏参数），可用于排查或写进脚本。",
+            );
+            ui.add_space(8.0);
+            let frame = egui::Frame::new()
+                .fill(Color32::from_rgb(0xf3, 0xf8, 0xfc))
+                .stroke(egui::Stroke::new(1.0, LINE_SOFT))
+                .corner_radius(egui::CornerRadius::same(R_SM))
+                .inner_margin(Vec2::new(10.0, 8.0));
+            frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ScrollArea::vertical()
+                    .id_salt("preview_scroll")
+                    .max_height(330.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        widgets::galley(
+                            ui,
+                            &command,
+                            F_MONO,
+                            Color32::from_rgb(0x45, 0x53, 0x62),
+                            false,
+                            ui.available_width(),
+                        );
+                    });
+            });
+        },
+        |ui| {
+            if widgets::button(
+                ui,
+                Btn::new("复制命令", BtnKind::Accent).h(40.0).icon(Icon::Copy),
+            ) {
+                copy = true;
+            }
+            if widgets::button(ui, Btn::new("关闭", BtnKind::Secondary).h(40.0)) {
+                close = true;
+            }
+        },
+    );
+    if copy {
+        ctx.copy_text(command.clone());
+        app.toast("命令已复制到剪贴板");
+    }
+    if close || matches!(modal_result, ModalResult::Closed) {
+        return;
+    }
+    app.dialog = Dialog::LaunchPreview(command);
 }

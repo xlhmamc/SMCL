@@ -605,11 +605,12 @@ fn log_panel(app: &mut App, ui: &mut Ui) {
                 job.wrap.max_width = width.max(120.0);
                 job.wrap.break_anywhere = true;
                 let font_id = FontId::new(F_MONO, egui::FontFamily::Monospace);
+                let keep = app.cfg.log_lines.clamp(200, 10_000) as usize;
                 let lines = app
                     .logs
                     .iter()
                     .rev()
-                    .take(600)
+                    .take(keep)
                     .rev()
                     .filter(|l| !app.simple_log || l.is_mc)
                     .filter(|l| needle.is_empty() || l.formatted().to_lowercase().contains(&needle))
