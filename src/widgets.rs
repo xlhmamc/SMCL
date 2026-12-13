@@ -351,14 +351,7 @@ pub fn button(ui: &mut Ui, b: Btn) -> bool {
         );
     }
 
-    let clicked = resp.clicked() && b.enabled;
-    if clicked {
-        if let Some(p) = resp.interact_pointer_pos() {
-            let time = ui.input(|i| i.time);
-            paint::with_fx(ui.ctx(), |fx| fx.spawn(p, time));
-        }
-    }
-    clicked
+    resp.clicked() && b.enabled
 }
 
 // ---------------------------------------------------------------- 选择控件
@@ -1514,12 +1507,6 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, kind: BtnKind, size: f32) -> bool {
         icon,
         INK,
     );
-    if resp.clicked() {
-        if let Some(p) = resp.interact_pointer_pos() {
-            let time = ui.input(|i| i.time);
-            paint::with_fx(ui.ctx(), |fx| fx.spawn(p, time));
-        }
-    }
     resp.clicked()
 }
 

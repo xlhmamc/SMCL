@@ -3,6 +3,7 @@
 //! 单一可执行文件、跨平台（Linux / Windows / macOS），前端按 Blue Archive 风格自绘。
 
 mod app;
+mod fx;
 mod pages;
 mod paint;
 mod services;

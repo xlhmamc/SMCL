@@ -354,6 +354,8 @@ pub struct App {
     /// 下载速度测试结果（顺序同下载源索引）
     pub speed_results: Vec<Option<u128>>,
     pub speed_testing: bool,
+    /// 点击光效状态
+    pub fx: crate::fx::ClickFx,
     /// 启动器更新检查结果
     pub update_info: Option<crate::services::update::UpdateInfo>,
     pub update_checked: bool,
@@ -413,6 +415,7 @@ impl App {
             java_dl_status: String::new(),
             speed_results: vec![None; 3],
             speed_testing: false,
+            fx: crate::fx::ClickFx::default(),
             update_info: None,
             update_checked: false,
             update_checking: false,
@@ -1777,6 +1780,37 @@ impl App {
         }
     }
 
+    /// 收集窗口内任意位置的鼠标左键按下，触发点击光效。
+    fn collect_clicks(&mut self, ctx: &egui::Context) {
+        if !self.cfg.click_effect || self.cfg.reduce_motion {
+            return;
+        }
+        let time = ctx.input(|i| i.time);
+        let mut points: Vec<Pos2> = Vec::new();
+        ctx.input(|i| {
+            for event in &i.events {
+                if let egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } = event
+                {
+                    points.push(*pos);
+                }
+            }
+        });
+        if std::env::var("SMCL_DEBUG_FX").is_ok() && !points.is_empty() {
+            eprintln!("[fx] clicks={} at {:?}", points.len(), points);
+        }
+        for (i, pos) in points.into_iter().enumerate() {
+            let seed = (time * 1000.0) as u32 ^ (pos.x as u32).wrapping_mul(73856093)
+                ^ (pos.y as u32).wrapping_mul(19349663)
+                ^ i as u32;
+            self.fx.spawn(pos, time, seed);
+        }
+    }
+
     /// 拖拽文件到窗口：.mrpack 导入整合包，.jar 放入 mods，.zip 放入资源包。
     fn handle_drops(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -2227,6 +2261,8 @@ impl eframe::App for App {
         }
 
         self.drain_events(ctx);
+        self.handle_drops(ctx);
+        self.collect_clicks(ctx);
         self.top_bar(ui);
         self.bottom_nav(ui);
         self.central(ui);
@@ -2243,10 +2279,13 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
 
-        // 点击光效（前景层，不拦截输入）
-        if !self.cfg.reduce_motion {
+        // 点击光效（Tooltip 图层，覆盖所有弹窗，不拦截输入）
+        if self.cfg.click_effect && !self.cfg.reduce_motion {
             let time = ctx.input(|i| i.time);
-            if paint::tick(ctx, time) {
+            let screen_h = ctx.content_rect().height();
+            self.fx.tick(time);
+            self.fx.draw(ctx, time, screen_h);
+            if self.fx.is_alive(time) {
                 ctx.request_repaint();
             }
         }

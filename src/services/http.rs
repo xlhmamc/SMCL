@@ -1,6 +1,6 @@
 //! HTTP 访问层：单一 ureq Agent（rustls + ring）、镜像源改写、超时与错误归一化。
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 

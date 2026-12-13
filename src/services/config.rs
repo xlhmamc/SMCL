@@ -126,6 +126,9 @@ pub struct LauncherConfig {
     /// 启动时检查启动器更新（GitHub Release）
     #[serde(rename = "CheckLauncherUpdate")]
     pub check_launcher_update: bool,
+    /// 点击光效（窗口内任意位置）
+    #[serde(rename = "ClickEffect")]
+    pub click_effect: bool,
 }
 
 impl Default for LauncherConfig {
@@ -157,6 +160,7 @@ impl Default for LauncherConfig {
             log_lines: 2000,
             log_retention_days: 7,
             check_launcher_update: true,
+            click_effect: true,
         }
     }
 }

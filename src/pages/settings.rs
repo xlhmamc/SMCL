@@ -338,10 +338,26 @@ fn launcher(app: &mut App, ui: &mut Ui) {
         );
 
         ui.add_space(8.0);
+        let mut click_fx = app.cfg.click_effect;
+        if widgets::checkbox(ui, &mut click_fx, "点击光效（窗口内任意位置）") {
+            app.cfg.click_effect = click_fx;
+            app.mark_dirty();
+            if !click_fx {
+                app.fx.clear();
+            }
+        }
+        widgets::hint_wrapped(
+            ui,
+            "蓝盘 + 双弧环 + 四枚三角碎片，按 ba-click-fx 的寿命与曲线绘制；关闭后立即清空。",
+        );
+        ui.add_space(4.0);
         let mut reduce = app.cfg.reduce_motion;
         if widgets::checkbox(ui, &mut reduce, "减少动态效果（关闭背景呼吸、弹窗入场与点击光效）") {
             app.cfg.reduce_motion = reduce;
             app.mark_dirty();
+            if reduce {
+                app.fx.clear();
+            }
         }
         widgets::hint_wrapped(
             ui,
