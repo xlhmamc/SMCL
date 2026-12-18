@@ -3,7 +3,7 @@
 //! 统一使用 `widgets::modal` 外壳：暗遮罩 + 标题带（左三角/居中标题/黄线/藏青叉）
 //! + 独立滚动的内容区 + 固定 footer。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Align, Color32, Layout, Rect, ScrollArea, Sense, Vec2};
 
@@ -23,6 +23,7 @@ pub fn ui(app: &mut App, ctx: &egui::Context) {
     match dialog {
         Dialog::None => {}
         Dialog::Folder(path) => folder(app, ctx, path),
+        Dialog::SkinFile { uuid, dir, selected } => skin_file(app, ctx, &uuid, &dir, &selected),
         Dialog::RenameInstance(name) => rename_instance(app, ctx, name),
         Dialog::Login(form) => login(app, ctx, form),
         Dialog::Confirm {
@@ -38,6 +39,155 @@ pub fn ui(app: &mut App, ctx: &egui::Context) {
         } => import_pack(app, ctx, dir, path, error, busy),
         Dialog::LaunchPreview(command) => launch_preview(app, ctx, command),
         Dialog::ModDetail => {}
+    }
+}
+
+/// 选择离线皮肤 PNG：与目录选择器同款，额外列出当前目录的 .png 文件。
+fn skin_file(app: &mut App, ctx: &egui::Context, uuid: &str, dir: &str, selected: &str) {
+    let mut current = PathBuf::from(dir);
+    if !current.is_dir() {
+        current = app
+            .cfg
+            .accounts
+            .iter()
+            .find(|a| a.uuid == uuid)
+            .and_then(|a| a.skin_path.clone())
+            .and_then(|p| PathBuf::from(p).parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| {
+                std::env::var("HOME")
+                    .or_else(|_| std::env::var("USERPROFILE"))
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| PathBuf::from("."))
+            });
+    }
+    let mut navigate: Option<PathBuf> = None;
+    let mut pick: Option<PathBuf> = None;
+    let mut chosen = selected.to_owned();
+    let mut accepted = false;
+    let mut cancelled = false;
+
+    let (result, _) = widgets::modal(
+        ctx,
+        ModalSpec {
+            id: "dlg_skin_file",
+            title: "选择皮肤（PNG）",
+            width: 640.0,
+            max_height: 540.0,
+            height: 470.0,
+        },
+        |ui| {
+            widgets::galley(
+                ui,
+                &current.display().to_string(),
+                F_SMALL,
+                INK,
+                true,
+                ui.available_width(),
+            );
+            ui.add_space(6.0);
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            let mut files: Vec<PathBuf> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&current) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        dirs.push(p);
+                    } else if p
+                        .extension()
+                        .map(|x| x.eq_ignore_ascii_case("png"))
+                        .unwrap_or(false)
+                    {
+                        files.push(p);
+                    }
+                }
+            }
+            dirs.sort();
+            files.sort();
+            ScrollArea::vertical()
+                .id_salt("skin_file_scroll")
+                .max_height(320.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if let Some(parent) = current.parent() {
+                        if widgets::button(ui, Btn::new(".. 上级目录", BtnKind::Ghost).h(32.0)) {
+                            navigate = Some(parent.to_path_buf());
+                        }
+                    }
+                    for d in &dirs {
+                        let label = format!(
+                            "▶  {}",
+                            d.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        );
+                        if widgets::button(
+                            ui,
+                            Btn::new(&label, BtnKind::White).h(34.0).w(ui.available_width() - 8.0),
+                        ) {
+                            navigate = Some(d.clone());
+                        }
+                        ui.add_space(2.0);
+                    }
+                    for f in &files {
+                        let name = f
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let is_sel = chosen == f.display().to_string();
+                        let label = format!("{}  {}", if is_sel { "◆" } else { "◇" }, name);
+                        if widgets::button(
+                            ui,
+                            Btn::new(&label, if is_sel { BtnKind::Secondary } else { BtnKind::White })
+                                .h(34.0)
+                                .w(ui.available_width() - 8.0),
+                        ) {
+                            pick = Some(f.clone());
+                        }
+                        ui.add_space(2.0);
+                    }
+                    if dirs.is_empty() && files.is_empty() {
+                        widgets::galley(ui, "此目录下没有子目录或 PNG 文件", F_CAPTION, MUTED, false, 400.0);
+                    }
+                });
+        },
+        |ui| {
+            let can_use = !chosen.is_empty();
+            if widgets::button(
+                ui,
+                Btn::new("使用此皮肤", BtnKind::Accent).h(40.0).enabled(can_use),
+            ) {
+                accepted = true;
+            }
+            if widgets::button(ui, Btn::new("取消", BtnKind::Secondary).h(40.0)) {
+                cancelled = true;
+            }
+        },
+    );
+    if let Some(p) = pick {
+        chosen = p.display().to_string();
+    }
+    if matches!(result, ModalResult::Closed) {
+        return;
+    }
+    if let Some(next) = navigate {
+        app.dialog = Dialog::SkinFile {
+            uuid: uuid.to_owned(),
+            dir: next.display().to_string(),
+            selected: chosen,
+        };
+        return;
+    }
+    if accepted && !chosen.is_empty() {
+        accounts::set_offline_skin(app, ctx, uuid, Path::new(&chosen));
+        return;
+    }
+    if !cancelled {
+        app.dialog = Dialog::SkinFile {
+            uuid: uuid.to_owned(),
+            dir: current.display().to_string(),
+            selected: chosen,
+        };
     }
 }
 
@@ -359,6 +509,7 @@ fn confirm(app: &mut App, ctx: &egui::Context, title: String, text: String, acti
         match action {
             ConfirmAction::DeleteAccount(uuid) => {
                 app.cfg.accounts.retain(|a| a.uuid != uuid);
+                app.skin_heads.remove(&uuid);
                 if app.cfg.selected_account_uuid.as_deref() == Some(uuid.as_str()) {
                     app.cfg.selected_account_uuid =
                         app.cfg.accounts.first().map(|a| a.uuid.clone());

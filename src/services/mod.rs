@@ -16,6 +16,7 @@ pub mod modrinth;
 pub mod mods;
 pub mod nbt;
 pub mod script;
+pub mod skin;
 pub mod system;
 pub mod update;
 pub mod updates;

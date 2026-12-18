@@ -214,6 +214,26 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    // 诊断：`smcl --probe-skin <uuid> [server]` 拉取外置账户皮肤并写出 PNG
+    if std::env::args().nth(1).as_deref() == Some("--probe-skin") {
+        let uuid = std::env::args().nth(2).unwrap_or_default();
+        let server = std::env::args()
+            .nth(3)
+            .unwrap_or_else(|| services::auth::LITTLESKIN_API.to_owned());
+        match services::auth::fetch_skin(&server, &uuid) {
+            Ok(bytes) => {
+                let path = std::env::temp_dir().join(format!("smcl-skin-{uuid}.png"));
+                let _ = std::fs::write(&path, &bytes);
+                match services::skin::validate(&bytes) {
+                    Ok((w, h)) => println!("OK {} bytes {w}x{h} -> {}", bytes.len(), path.display()),
+                    Err(e) => println!("ERR 皮肤无效：{e}"),
+                }
+            }
+            Err(e) => println!("ERR {e}"),
+        }
+        return Ok(());
+    }
+
     // 诊断：`smcl --probe <url>` 直接请求并打印结果（排查镜像源/网络问题）
     if let Some(url) = std::env::args().nth(2) {
         if std::env::args().nth(1).as_deref() == Some("--probe") {

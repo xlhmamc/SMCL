@@ -55,3 +55,30 @@ pub fn authenticate(server: &str, username: &str, password: &str) -> Result<Auth
         username: name,
     })
 }
+
+/// 拉取外置账户在皮肤站上的皮肤 PNG（Yggdrasil session server）。
+pub fn fetch_skin(server: &str, uuid: &str) -> Result<Vec<u8>, String> {
+    let url = format!(
+        "{}/sessionserver/session/minecraft/profile/{}",
+        server.trim_end_matches('/'),
+        uuid
+    );
+    let profile = http::get_json(&url)?;
+    let skin_url = crate::services::skin::skin_url_from_profile(&profile)
+        .ok_or_else(|| "皮肤站档案里没有皮肤".to_owned())?;
+    let data = http::get_bytes(&skin_url)?;
+    if data.is_empty() {
+        return Err("皮肤文件为空".to_owned());
+    }
+    Ok(data)
+}
+
+/// 取皮肤站上该账户的档案（用于读取用户名/皮肤地址）。
+pub fn profile(server: &str, uuid: &str) -> Result<Value, String> {
+    let url = format!(
+        "{}/sessionserver/session/minecraft/profile/{}",
+        server.trim_end_matches('/'),
+        uuid
+    );
+    http::get_json(&url)
+}

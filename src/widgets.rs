@@ -4,7 +4,7 @@
 //! 斜角只作用于背景几何，文字与命中区域保持正立。
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CursorIcon, FontId, Id, Layout, Pos2, Rect, Response, RichText,
+    self, Align, Align2, Color32, CursorIcon, FontId, Id, Layout, Pos2, Rect, Response, RichText, TextureHandle,
     ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, WidgetText,
 };
 
@@ -1512,13 +1512,18 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, kind: BtnKind, size: f32) -> bool {
 
 /// 账户头像：按名称散列取固定色板，首字/首字母正立。
 pub fn avatar(ui: &mut Ui, name: &str, size: f32) -> Rect {
+    avatar_with(ui, name, size, None)
+}
+
+/// 带皮肤头像的版本：`face` 为 Some 时画皮肤头部，否则回落为字母头像。
+pub fn avatar_with(ui: &mut Ui, name: &str, size: f32, face: Option<&TextureHandle>) -> Rect {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    paint_avatar(ui.painter(), rect, name);
+    paint_avatar(ui.painter(), rect, name, face);
     rect
 }
 
 /// 账户胶囊：头像 + 名称 + 下拉指示（顶栏入口）。
-pub fn account_chip(ui: &mut Ui, name: &str, kind: &str) -> bool {
+pub fn account_chip(ui: &mut Ui, name: &str, kind: &str, face: Option<&TextureHandle>) -> bool {
     let label_w = ui
         .painter()
         .layout_no_wrap(name.to_owned(), font(F_SMALL + 0.5), INK)
@@ -1545,7 +1550,7 @@ pub fn account_chip(ui: &mut Ui, name: &str, kind: &str) -> bool {
         Vec2::splat(34.0),
     );
     // 头像（复用 avatar 的绘制逻辑，但这里使用已分配矩形）
-    paint_avatar(p, av, name);
+    paint_avatar(p, av, name, face);
     p.text(
         Pos2::new(av.right() + 9.0, rect.center().y - 6.0),
         Align2::LEFT_CENTER,
@@ -1573,7 +1578,32 @@ pub fn account_chip(ui: &mut Ui, name: &str, kind: &str) -> bool {
     resp.clicked()
 }
 
-fn paint_avatar(p: &egui::Painter, rect: Rect, name: &str) {
+fn paint_avatar(p: &egui::Painter, rect: Rect, name: &str, face: Option<&TextureHandle>) {
+    if let Some(tex) = face {
+        // 圆角矩形 + 皮肤头部贴图。
+        // 注意：带纹理的 RectShape 不能在自身带 stroke —— epaint 会往带纹理的 mesh 里
+        // 追加描边顶点并触发 debug 断言（tessellate_rect → stroke_closed）。描边单独画。
+        let radius = egui::CornerRadius::same((rect.width() * 0.24) as u8);
+        let shape = egui::epaint::RectShape::new(
+            rect,
+            radius,
+            Color32::WHITE,
+            Stroke::NONE,
+            StrokeKind::Inside,
+        )
+        .with_texture(
+            tex.id(),
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+        );
+        p.add(egui::Shape::Rect(shape));
+        p.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, alpha(NAVY, 0.18)),
+            StrokeKind::Inside,
+        );
+        return;
+    }
     let palette = [
         (Color32::from_rgb(0xa2, 0xef, 0xff), Color32::from_rgb(0x36, 0xb7, 0xed)),
         (Color32::from_rgb(0x9f, 0xd9, 0xf2), Color32::from_rgb(0x46, 0x7a, 0x99)),

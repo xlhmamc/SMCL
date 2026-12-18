@@ -113,6 +113,12 @@ pub enum Dialog {
     },
     /// 启动命令预览（只读，可复制）
     LaunchPreview(String),
+    /// 选择离线皮肤 PNG：账户 UUID + 当前浏览目录 + 已选文件
+    SkinFile {
+        uuid: String,
+        dir: String,
+        selected: String,
+    },
     /// 导入整合包：目录 + 路径输入 + 扫描到的 .mrpack
     ImportPack {
         dir: String,
@@ -297,6 +303,8 @@ pub enum Event {
     UpdateChecked(Result<Option<crate::services::update::UpdateInfo>, String>),
     LoginOk(String, String, String, String),
     LoginFailed(String),
+    /// 皮肤站拉取到的皮肤 PNG（账户 UUID, bytes）
+    SkinBytes(String, Vec<u8>),
 }
 
 // ---------------------------------------------------------------- App
@@ -311,6 +319,8 @@ pub struct App {
     pub logo: Option<TextureHandle>,
     pub textures: HashMap<String, TextureHandle>,
     pub pending_icons: Vec<(String, Vec<u8>)>,
+    /// 账户皮肤头像贴图（按 UUID）
+    pub skin_heads: HashMap<String, TextureHandle>,
 
     pub tx: Sender<Event>,
     pub rx: Receiver<Event>,
@@ -385,6 +395,7 @@ impl App {
             logo,
             textures: HashMap::new(),
             pending_icons: Vec::new(),
+            skin_heads: HashMap::new(),
             tx,
             rx,
             versions: Vec::new(),
@@ -441,6 +452,7 @@ impl App {
         app.refresh_java();
         app.refresh_versions();
         app.ensure_instance_loaded();
+        app.bootstrap_skins(&cc.egui_ctx);
         if app.cfg.auto_check_updates {
             app.load_manifest();
         }
@@ -1255,6 +1267,129 @@ impl App {
         self.textures.get(key)
     }
 
+    // ---------------- 皮肤头像 ----------------
+
+    /// 账户皮肤头部贴图（没有则退回字母头像）。
+    pub fn skin_head(&self, uuid: &str) -> Option<&TextureHandle> {
+        self.skin_heads.get(uuid)
+    }
+
+    /// 用皮肤 PNG 字节生成头部贴图。
+    pub fn set_skin_head(&mut self, ctx: &egui::Context, uuid: &str, bytes: &[u8]) -> bool {
+        match crate::services::skin::head_from_png(bytes, 64) {
+            Ok(head) => {
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [head.size as usize, head.size as usize],
+                    &head.rgba,
+                );
+                let tex = ctx.load_texture(
+                    format!("skin:{uuid}"),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.skin_heads.insert(uuid.to_owned(), tex);
+                true
+            }
+            Err(e) => {
+                self.log_error(format!("皮肤解析失败：{e}"));
+                false
+            }
+        }
+    }
+
+    /// 启动时加载本地皮肤（离线）与皮肤站缓存（外置），并在后台刷新外置账户皮肤。
+    pub fn bootstrap_skins(&mut self, ctx: &egui::Context) {
+        let accounts = self.cfg.accounts.clone();
+        let base = config::base_dir();
+        for a in accounts {
+            if a.is_offline() {
+                if let Some(path) = &a.skin_path {
+                    match std::fs::read(path) {
+                        Ok(bytes) => {
+                            self.set_skin_head(ctx, &a.uuid, &bytes);
+                        }
+                        Err(e) => self.log_error(format!("读取皮肤失败 {path}：{e}")),
+                    }
+                }
+            } else {
+                if let Ok(bytes) =
+                    std::fs::read(crate::services::skin::cache_path(&base, &a.uuid))
+                {
+                    self.set_skin_head(ctx, &a.uuid, &bytes);
+                }
+                if let Some(server) = a.yggdrasil_server_url.clone() {
+                    self.spawn_skin_fetch(a.uuid.clone(), server);
+                }
+            }
+        }
+    }
+
+    /// 把离线皮肤落到指定实例（LocalSkin + CustomSkinLoader），后台执行。
+    pub fn spawn_offline_skin_apply(&self, username: String, instance: String, bytes: Vec<u8>) {
+        let cfg = self.cfg.clone();
+        let tx = self.tx.clone();
+        let cache_root = config::base_dir().join("cache");
+        std::thread::spawn(move || {
+            use crate::services::log::{LogLevel, LogLine};
+            let mc = crate::services::version::guess_base_version(&instance)
+                .unwrap_or_else(|| instance.clone());
+            let loader = crate::services::system::loader_of_instance(&cfg.minecraft_root, &instance);
+            let game_dir = cfg.game_dir(&instance);
+            let mods_dir = cfg.mods_dir(&instance);
+            let tx_log = tx.clone();
+            let mut log = move |m: String| {
+                crate::app::emit(
+                    &tx_log,
+                    Event::Log(LogLine::new(m, "@.launcher.Skin", LogLevel::Info, false)),
+                );
+            };
+            match crate::services::skin::apply_offline_skin(
+                &game_dir,
+                &mods_dir,
+                &mc,
+                loader,
+                &username,
+                &bytes,
+                &cache_root,
+                &mut log,
+            ) {
+                Ok(()) => crate::app::emit(
+                    &tx,
+                    Event::Log(LogLine::new(
+                        format!("离线皮肤已应用到实例 {instance}（CustomSkinLoader 本地皮肤）"),
+                        "@.launcher.Skin",
+                        LogLevel::Info,
+                        false,
+                    )),
+                ),
+                Err(e) => crate::app::emit(
+                    &tx,
+                    Event::Log(LogLine::new(
+                        format!("离线皮肤未写入游戏：{e}"),
+                        "@.launcher.Skin",
+                        LogLevel::Warn,
+                        false,
+                    )),
+                ),
+            }
+        });
+    }
+
+    /// 后台拉取皮肤站皮肤（成功则写缓存并回传 UI 线程）。
+    pub fn spawn_skin_fetch(&self, uuid: String, server: String) {
+        if server.trim().is_empty() || uuid.is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        let base = config::base_dir();
+        std::thread::spawn(move || {
+            if let Ok(bytes) = crate::services::auth::fetch_skin(&server, &uuid) {
+                let _ = crate::services::skin::write_cache(&base, &uuid, &bytes);
+                crate::app::emit(&tx, Event::SkinBytes(uuid, bytes));
+            }
+        });
+    }
+
     // ---------------- 事件处理 ----------------
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -1444,6 +1579,9 @@ impl App {
                 }
                 Event::Icon(key, bytes) => {
                     self.pending_icons.push((key, bytes));
+                }
+                Event::SkinBytes(uuid, bytes) => {
+                    self.set_skin_head(ctx, &uuid, &bytes);
                 }
                 Event::Mods(rows, compat, installed) => {
                     self.inst.mods = rows;
@@ -1733,10 +1871,17 @@ impl App {
                     };
                     self.cfg.accounts.retain(|a| a.uuid != uuid);
                     self.cfg.accounts.push(account);
-                    self.cfg.selected_account_uuid = Some(uuid);
+                    self.cfg.selected_account_uuid = Some(uuid.clone());
                     self.mark_dirty();
                     self.dialog = Dialog::None;
                     self.toast(format!("已添加账户 {username}"));
+                    if let Some(acc) = self.cfg.accounts.iter().find(|a| a.uuid == uuid) {
+                        let server = acc
+                            .yggdrasil_server_url
+                            .clone()
+                            .unwrap_or_else(|| crate::services::auth::LITTLESKIN_API.to_owned());
+                        self.spawn_skin_fetch(uuid.clone(), server);
+                    }
                 }
                 Event::LoginFailed(message) => {
                     self.account_busy = false;
@@ -1991,7 +2136,11 @@ impl App {
                             ),
                             None => ("未登录账号".to_owned(), "点击添加账户".to_owned()),
                         };
-                        if widgets::account_chip(ui, &name, &kind) {
+                        let face = account
+                            .as_ref()
+                            .and_then(|a| self.skin_heads.get(&a.uuid))
+                            .cloned();
+                        if widgets::account_chip(ui, &name, &kind, face.as_ref()) {
                             self.page = Page::Accounts;
                         }
                         ui.add_space(4.0);

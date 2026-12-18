@@ -13,7 +13,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
             widgets::galley(ui, "账户管理", 24.0, NAVY, true, 400.0);
             widgets::galley(
                 ui,
-                "离线账户可直接启动游戏；LittleSkin 提供外置皮肤与皮肤站认证。正版（Microsoft）登录暂未接入。",
+                "离线账户可直接启动游戏并可换本地皮肤；LittleSkin 提供外置皮肤与皮肤站认证。头像一律取皮肤头部（外置账户读皮肤站皮肤）。正版（Microsoft）登录暂未接入。",
                 F_CAPTION,
                 MUTED_SOFT,
                 false,
@@ -62,7 +62,13 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                     .enabled(false),
             );
         });
-        ui.add_space(10.0);
+        ui.add_space(8.0);
+        widgets::note(
+            ui,
+            "离线皮肤选 64×64 / 64×32 的 PNG，头像立即变皮肤头部；进游戏靠 CustomSkinLoader 本地皮肤，\
+             需要 Fabric / Quilt / Forge / NeoForge 实例（启动时缺失会自动装）。",
+        );
+        ui.add_space(8.0);
 
         let accounts = app.cfg.accounts.clone();
         if accounts.is_empty() {
@@ -148,7 +154,8 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                             return;
                         }
 
-                        widgets::avatar(ui, &account.username, 38.0);
+                        let face = app.skin_heads.get(&account.uuid).cloned();
+                        widgets::avatar_with(ui, &account.username, 38.0, face.as_ref());
                         ui.add_space(10.0);
                         let offline = account.is_offline();
                         let badge_fill = if offline {
@@ -164,18 +171,33 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                                     widgets::badge(ui, "当前", CYAN, NAVY);
                                 }
                             });
+                            let skin_note = match &account.skin_path {
+                                Some(p) if offline => format!(
+                                    "　·　皮肤 {}",
+                                    std::path::Path::new(p)
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| p.clone())
+                                ),
+                                _ => String::new(),
+                            };
                             widgets::galley(
                                 ui,
                                 &if offline {
-                                    format!("UUID {}", short_uuid(&account.uuid))
+                                    format!("UUID {}{}", short_uuid(&account.uuid), skin_note)
                                 } else {
                                     format!(
-                                        "{}　·　UUID {}",
+                                        "{}　·　UUID {}{}",
                                         account
                                             .yggdrasil_server_url
                                             .clone()
                                             .unwrap_or_else(|| "外置登录".to_owned()),
-                                        short_uuid(&account.uuid)
+                                        short_uuid(&account.uuid),
+                                        if app.skin_heads.contains_key(&account.uuid) {
+                                            "　·　皮肤站皮肤"
+                                        } else {
+                                            ""
+                                        }
                                     )
                                 },
                                 F_CAPTION,
@@ -205,6 +227,35 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                                 app.acct.editing =
                                     Some((account.uuid.clone(), account.username.clone()));
                             }
+                            if offline {
+                                if widgets::button(
+                                    ui,
+                                    Btn::new("皮肤", BtnKind::Secondary).h(30.0).small(),
+                                ) {
+                                    let dir = account
+                                        .skin_path
+                                        .as_ref()
+                                        .and_then(|p| {
+                                            std::path::Path::new(p)
+                                                .parent()
+                                                .map(|d| d.display().to_string())
+                                        })
+                                        .unwrap_or_default();
+                                    app.dialog = Dialog::SkinFile {
+                                        uuid: account.uuid.clone(),
+                                        dir,
+                                        selected: account.skin_path.clone().unwrap_or_default(),
+                                    };
+                                }
+                            } else if widgets::button(
+                                ui,
+                                Btn::new("刷新皮肤", BtnKind::Secondary).h(30.0).small(),
+                            ) {
+                                if let Some(server) = account.yggdrasil_server_url.clone() {
+                                    app.spawn_skin_fetch(account.uuid.clone(), server);
+                                    app.toast("正在从皮肤站刷新皮肤...");
+                                }
+                            }
                         });
                     });
                     if resp.clicked() {
@@ -215,6 +266,41 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                 }
             });
     });
+}
+
+/// 为离线账户设置皮肤：校验 → 记入 SkinPath → 更新头像 → 写入当前实例。
+pub fn set_offline_skin(app: &mut App, ctx: &egui::Context, uuid: &str, path: &std::path::Path) {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            app.toast(format!("读取皮肤失败：{e}"));
+            return;
+        }
+    };
+    if bytes.len() > 4 * 1024 * 1024 {
+        app.toast("皮肤文件过大（> 4 MB）");
+        return;
+    }
+    match crate::services::skin::validate(&bytes) {
+        Ok((w, h)) => {
+            app.log(format!("离线皮肤：{}（{w}×{h}）", path.display()));
+        }
+        Err(e) => {
+            app.toast(format!("皮肤无效：{e}"));
+            return;
+        }
+    }
+    let mut username = String::new();
+    if let Some(acc) = app.cfg.accounts.iter_mut().find(|a| a.uuid == uuid) {
+        acc.skin_path = Some(path.display().to_string());
+        username = acc.username.clone();
+    }
+    app.mark_dirty();
+    app.set_skin_head(ctx, uuid, &bytes);
+    app.toast("皮肤已更新");
+    if let Some(instance) = app.selected_version.clone() {
+        app.spawn_offline_skin_apply(username, instance, bytes);
+    }
 }
 
 fn short_uuid(uuid: &str) -> String {
@@ -234,6 +320,7 @@ pub fn commit_edit(app: &mut App, uuid: &str) {
         app.toast("账户名称不能为空");
         return;
     }
+    let mut moved_head: Option<(String, egui::TextureHandle)> = None;
     if let Some(account) = app.cfg.accounts.iter_mut().find(|a| a.uuid == uuid) {
         account.username = name.clone();
         if account.is_offline() {
@@ -241,9 +328,16 @@ pub fn commit_edit(app: &mut App, uuid: &str) {
             if app.cfg.selected_account_uuid.as_deref() == Some(account.uuid.as_str()) {
                 app.cfg.selected_account_uuid = Some(new_uuid.clone());
             }
-            account.uuid = new_uuid;
+            account.uuid = new_uuid.clone();
+            // 头像贴图按 UUID 索引，改名后 UUID 变了要一起搬
+            if let Some(tex) = app.skin_heads.remove(uuid) {
+                moved_head = Some((new_uuid, tex));
+            }
         }
         app.log(format!("账户已重命名为 {name}"));
+    }
+    if let Some((new_uuid, tex)) = moved_head {
+        app.skin_heads.insert(new_uuid, tex);
     }
     app.acct.editing = None;
     app.mark_dirty();

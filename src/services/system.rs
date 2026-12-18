@@ -395,6 +395,9 @@ pub fn list_version_dirs(versions_root: &Path) -> Vec<String> {
 }
 
 /// 从实例版本 JSON 的 libraries 判定加载器：fabric / forge / neoforge / quilt / vanilla。
+///
+/// 注意 Forge 1.20.1+ 的安装器不再写入 `net.minecraftforge:forge:`，
+/// 只留 `net.minecraftforge:*` 与 `net.neoforged.fancymodloader:*`，因此按组分两轮判定。
 pub fn loader_of_instance(minecraft_root: &str, name: &str) -> &'static str {
     let path = PathBuf::from(minecraft_root)
         .join("versions")
@@ -406,28 +409,39 @@ pub fn loader_of_instance(minecraft_root: &str, name: &str) -> &'static str {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
         return "vanilla";
     };
-    let mut kinds = 0;
-    if let Some(libs) = v.get("libraries").and_then(|l| l.as_array()) {
-        for lib in libs {
-            let lib_name = lib.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            if lib_name.starts_with("net.fabricmc:fabric-loader:") {
-                return "fabric";
-            }
-            if lib_name.starts_with("org.quiltmc:quilt-loader:") {
-                return "quilt";
-            }
-            if lib_name.starts_with("net.neoforged:neoforge:") {
-                kinds += 1;
-                if kinds > 0 {
-                    return "neoforge";
-                }
-            }
-            if lib_name.starts_with("net.minecraftforge:forge:")
-                || lib_name.starts_with("net.minecraftforge:fmlloader:")
-            {
+    let Some(libs) = v.get("libraries").and_then(|l| l.as_array()) else {
+        return "vanilla";
+    };
+    let mut has_mcforge_group = false;
+    let mut has_fml_group = false;
+    for lib in libs {
+        let lib_name = lib.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        let mut parts = lib_name.split(':');
+        let group = parts.next().unwrap_or("");
+        let artifact = parts.next().unwrap_or("");
+        // 第一轮：明确带加载器标记的
+        if group == "net.fabricmc" && artifact == "fabric-loader" {
+            return "fabric";
+        }
+        if group == "org.quiltmc" && artifact == "quilt-loader" {
+            return "quilt";
+        }
+        if group == "net.neoforged" && matches!(artifact, "neoforge" | "forge" | "fmlloader") {
+            return "neoforge";
+        }
+        if group == "net.minecraftforge" {
+            if matches!(artifact, "forge" | "fmlloader") {
                 return "forge";
             }
+            has_mcforge_group = true;
         }
+        if group == "net.neoforged.fancymodloader" {
+            has_fml_group = true;
+        }
+    }
+    // 第二轮：1.20.1 Forge 等不写主 artifact 的布局
+    if has_fml_group || has_mcforge_group {
+        return "forge";
     }
     "vanilla"
 }
@@ -441,6 +455,15 @@ pub fn loader_version_of_instance(minecraft_root: &str, name: &str) -> Option<(S
     let text = std::fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     let libs = v.get("libraries")?.as_array()?;
+    let from_name = || -> Option<(String, String)> {
+        // 例如 1.20.1-forge-47.1.84 / 1.21.1-neoforge-21.1.80
+        for (tag, label) in [("-neoforge-", "NeoForge"), ("-forge-", "Forge")] {
+            if let Some((_, ver)) = name.split_once(tag) {
+                return Some((label.to_owned(), ver.to_owned()));
+            }
+        }
+        None
+    };
     for lib in libs {
         let lib_name = lib.get("name").and_then(|n| n.as_str()).unwrap_or("");
         let mut parts = lib_name.split(':');
@@ -470,7 +493,7 @@ pub fn loader_version_of_instance(minecraft_root: &str, name: &str) -> Option<(S
             _ => {}
         }
     }
-    None
+    from_name()
 }
 
 pub fn read_inherits_from(json_path: &Path) -> Option<String> {

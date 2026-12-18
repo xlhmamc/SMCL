@@ -60,12 +60,15 @@ fn hero(app: &mut App, ui: &mut Ui) {
         .selected_version
         .clone()
         .unwrap_or_else(|| "尚未选择版本".to_owned());
-    let account = app
-        .cfg
-        .selected_account()
-        .cloned()
+    let account_model = app.cfg.selected_account().cloned();
+    let account = account_model
+        .clone()
         .map(|a| (a.username, a.account_type))
         .unwrap_or_else(|| ("未登录账号".to_owned(), "离线/外置登录".to_owned()));
+    let account_face = account_model
+        .as_ref()
+        .and_then(|a| app.skin_heads.get(&a.uuid))
+        .cloned();
     let java = java_label(app);
     let memory = if app.inst.cfg.use_custom_settings {
         app.inst.cfg.custom_memory
@@ -82,7 +85,7 @@ fn hero(app: &mut App, ui: &mut Ui) {
     let card = widgets::slanted_card(ui, hero_h, 30.0, |ui| {
         // 账户行：头像 + 名称 + 类型
         ui.horizontal(|ui| {
-            widgets::avatar(ui, &account.0, 40.0);
+            widgets::avatar_with(ui, &account.0, 40.0, account_face.as_ref());
             ui.add_space(8.0);
             ui.vertical(|ui| {
                 ui.add_space(1.0);
@@ -735,6 +738,70 @@ impl App {
 
         std::thread::spawn(move || {
             let mut lines = Vec::new();
+            // 账户皮肤：写进实例的 CustomSkinLoader 本地皮肤（离线用 SkinPath，外置用皮肤站缓存）
+            let skin_src: Option<(String, Vec<u8>)> = if req.account.is_offline() {
+                req.account.skin_path.clone().and_then(|p| {
+                    match std::fs::read(&p) {
+                        Ok(b) => Some((p, b)),
+                        Err(e) => {
+                            lines.push(crate::services::log::LogLine::new(
+                                format!("读取离线皮肤失败 {p}：{e}"),
+                                "@.launcher.Skin",
+                                crate::services::log::LogLevel::Warn,
+                                false,
+                            ));
+                            None
+                        }
+                    }
+                })
+            } else {
+                let cache = crate::services::skin::cache_path(
+                    &crate::services::config::base_dir(),
+                    &req.account.uuid,
+                );
+                std::fs::read(&cache)
+                    .ok()
+                    .map(|b| (cache.display().to_string(), b))
+            };
+            if let Some((src, bytes)) = skin_src {
+                let mc = crate::services::version::guess_base_version(&req.instance)
+                    .unwrap_or_else(|| req.instance.clone());
+                let loader = crate::services::system::loader_of_instance(
+                    &req.cfg.minecraft_root,
+                    &req.instance,
+                );
+                // 外置账户在原版实例上不打扰（皮肤站皮肤本应由 authlib-injector 提供）
+                if req.account.is_offline() || loader != "vanilla" {
+                    let game_dir = req.cfg.game_dir(&req.instance);
+                    let mods_dir = req.cfg.mods_dir(&req.instance);
+                    let cache_dir = crate::services::config::base_dir().join("cache");
+                    let mut log = |m: String| {
+                        lines.push(crate::services::log::LogLine::new(
+                            m,
+                            "@.launcher.Skin",
+                            crate::services::log::LogLevel::Info,
+                            false,
+                        ));
+                    };
+                    if let Err(e) = crate::services::skin::apply_offline_skin(
+                        &game_dir,
+                        &mods_dir,
+                        &mc,
+                        loader,
+                        &req.account.username,
+                        &bytes,
+                        &cache_dir,
+                        &mut log,
+                    ) {
+                        lines.push(crate::services::log::LogLine::new(
+                            format!("皮肤未写入游戏（{src}）：{e}"),
+                            "@.launcher.Skin",
+                            crate::services::log::LogLevel::Warn,
+                            false,
+                        ));
+                    }
+                }
+            }
             match launch::build(req, &mut lines) {
                 Ok(plan) => {
                     for l in lines {

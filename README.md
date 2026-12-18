@@ -116,7 +116,10 @@ cargo build --release
 | 离线账户（含标准 v3 离线 UUID） | ✅ | `MD5("OfflinePlayer:"+name)` 后强制 v3 位，与服务端离线验证一致 |
 | 外置登录（LittleSkin / Yggdrasil） | ✅ | 新增密码掩码输入与错误提示；令牌仅用于本次会话配置 |
 | 正版（Microsoft）登录 | ⛔ | 按要求本期不做；界面保留禁用按钮并注明「暂未支持」 |
-| 更换皮肤 / 上传皮肤 | ⛔ | 原版也只是占位按钮，本期未接入 |
+| **离线账户换皮肤** | ✅ | 账户行「皮肤」→ 内置 PNG 选择器（64×64 / 64×32 / 整数倍高清）；写入 `SkinPath`，头像立即换成皮肤头部（基础层 + 帽子层 alpha 叠加） |
+| **皮肤头像** | ✅ | 离线账户读本地皮肤，外置账户拉 `sessionserver/session/minecraft/profile/<uuid>` 的 `textures.SKIN.url` 并缓存到 `<数据目录>/skins/<uuid>.png`；顶栏胶囊、账户列表、主页入口卡统一用头部贴图，取不到才退回字母头像 |
+| **离线皮肤进游戏** | ✅ | 启动/应用时写入 `CustomSkinLoader/LocalSkin/skins/<用户名>.png` + `CustomSkinLoader.json`（LocalSkin 本地加载器），mods 里没有就按实例的 MC 版本 + 加载器从 Modrinth 装 `CustomSkinLoader`（Forge/NeoForge 选 ForgeV2、Fabric/Quilt 选 Fabric 构建），并缓存到 `<数据目录>/cache/`；实测 1.20.1 Forge 进世界后角色即为自定义皮肤 |
+| 外置登录皮肤进游戏 | ⚠️ | 未注入 authlib-injector，外置账户的皮肤靠上面的本地皮肤通道带入游戏（原版实例不写文件、静默跳过） |
 | 版本扫描（含隐藏继承原版） | ✅ | 识别 `inheritsFrom`，默认隐藏被加载器依赖的原版目录 |
 | Java 自动发现 | ✅ | PATH、JAVA_HOME/JDK_HOME、各启动器 runtime、常见 JDK 目录；显示版本与路径 |
 | 原版安装 | ✅ | 版本 JSON → 客户端 Jar → 依赖库 → natives 分类包 → 资源索引与 objects，全部 SHA1 校验 |
@@ -193,7 +196,7 @@ cargo build --release
 | 控制台 | **过滤输入、跟随开关、仅游戏、复制到剪贴板、清空、打开日志目录**；按行数与宽度缓存排版结果 |
 | 下载 · 版本 | 「全部版本 / 仅未安装」筛选 chip、已安装徽标、列表高度自适应、进度条带百分比与阶段标签 |
 | 下载 · 模组 | 「下载量 / 最近更新」分段排序、已安装徽标、加载旋转指示器、空结果时的小图案点缀 |
-| 账户 | 每行头像（按名称散列取色）、`当前` 徽标、空状态插画与离线 UUID 说明 |
+| 账户 | 每行头像（有皮肤用皮肤头部，否则按名称散列取色）、`当前` 徽标；离线账户有「皮肤」按钮（PNG 选择器），外置账户有「刷新皮肤」；空状态插画与离线 UUID 说明 |
 | 实例 | 标题前增加实例标识块（白底圆角 + 方块图标），面板统一铺满宽度 |
 | 反馈 | 提示条加青色勾选徽标、白字重排；按钮悬停上浮 1px、列表行悬停投影 |
 | 交互 | **窗口尺寸记忆**；快捷键 `F5` 刷新、`Ctrl+L` 启动、`Ctrl+1~4` 切页 |
@@ -311,6 +314,7 @@ smcl --probe-launch <实例名>        # 只构建启动参数并打印（不启
 smcl --install <版本> [0|1|2]       # 命令行安装原版（验证下载管线）
 smcl --probe-neoforge <mc>          # 列出 NeoForge 版本（含安装器直链）
 smcl --install-neoforge <mc> <ver>  # 命令行安装 NeoForge 实例
+smcl --probe-skin <uuid> [server]   # 拉取外置账户皮肤并校验/写出 PNG
 SMCL_START_PAGE=download|instance|settings|...   # 启动后直接定位页面（开发/截图用）
 SMCL_WINDOW_SIZE=960x640            # 覆盖初始窗口尺寸（窄窗口验收）
 ```
@@ -318,6 +322,11 @@ SMCL_WINDOW_SIZE=960x640            # 覆盖初始窗口尺寸（窄窗口验收
 ---
 
 ## 验证记录
+
+- 皮肤（v0.3.5）：`--probe-skin 0feb8215…` 从 LittleSkin 取到 2052 字节 64×64 皮肤；账户页两张头像分别显示本地皮肤与皮肤站皮肤；
+  离线皮肤写入 `1.20.1-forge-47.1.84` 后启动，CustomSkinLoader 14.28-ForgeV2 加载成功，创造新世界 F5 第三人称确认角色为所换皮肤（写入即生效）；
+  Fabric 实例自动选中 `CustomSkinLoader_Fabric-14.28.jar`；原版实例只在日志里提示需要模组加载器。
+  注意 CSL 15.x 的 Universal 构建在 Forge 47 上会因 JPMS 包冲突（`module customskinloader exports package net.minecraft.client.renderer`）启动失败，因此固定优先 ForgeV2 / Fabric 构建，Universal 仅兜底。
 
 在 Linux + Xvfb（1440×960）下逐页截图核对，并用真实网络跑通了以下链路：
 
@@ -370,10 +379,11 @@ src/
   app.rs          状态机、事件总线、顶栏 / 底栏 / 背景 / 提示
   theme.rs        色板、字体、egui 全局样式
   widgets.rs      BA 控件套件与弹窗外壳
-  paint.rs        斜切几何、背景、装饰、点击光效
+  paint.rs        斜切几何、背景、装饰
+  fx.rs           点击光效（蓝盘/双弧环/三角碎片）与鼠标拖尾
   pages/          home / download / instance / settings / accounts / dialogs
   services/       config / http / download / version / launch / loader / mods / modrinth /
-                  java / system / log / auth / fabric_ver / app_info
+                  java / system / log / auth / skin / fabric_ver / app_info
 assets/
   brand/smcl-logo.png   主标题标志（生成器导出）
   fonts/smcl-sans.ttf   中文子集（含 LICENSE.txt）
