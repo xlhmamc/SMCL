@@ -433,6 +433,33 @@ pub fn xbox_authenticate(ms_access: &str) -> Result<XboxToken, String> {
     })
 }
 
+/// 把 login_with_xbox 的失败响应翻成可读提示。
+/// 403 且带 "Invalid app registration" 说明该 Azure 应用不在 Mojang 的第三方应用白名单里
+/// （新应用必须在 https://aka.ms/mce-reviewappid 提交申请）。
+pub fn describe_mc_login_error(status: u16, body: &str) -> String {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let detail = v
+        .get("errorMessage")
+        .and_then(|x| x.as_str())
+        .or_else(|| v.get("error").and_then(|x| x.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if status == 403 && detail.to_lowercase().contains("app registration") {
+        return "Mojang 拒绝了这个应用：该 Azure 客户端 ID 不在 Minecraft 第三方应用白名单里\
+                （新应用需在 https://aka.ms/mce-reviewappid 提交申请，Mojang 人工审核）"
+            .to_owned();
+    }
+    if status == 401 {
+        return format!("Minecraft 服务登录失败（HTTP 401：Xbox 令牌无效或已过期）");
+    }
+    if detail.is_empty() {
+        format!("Minecraft 服务登录失败（HTTP {status}）")
+    } else {
+        format!("Minecraft 服务登录失败（HTTP {status}）：{detail}")
+    }
+}
+
 /// Minecraft 服务登录，返回 (access_token, 过期时间戳)。
 pub fn minecraft_login(xbox: &XboxToken) -> Result<(String, i64), String> {
     let body = serde_json::json!({
@@ -441,7 +468,7 @@ pub fn minecraft_login(xbox: &XboxToken) -> Result<(String, i64), String> {
     .to_string();
     let (status, text) = http::post_json_status(MC_LOGIN_URL, &body, None)?;
     if !(200..300).contains(&status) {
-        return Err(format!("Minecraft 服务登录失败（HTTP {status}）"));
+        return Err(describe_mc_login_error(status, &text));
     }
     let v: Value = serde_json::from_str(&text).map_err(|e| format!("MC 响应解析失败：{e}"))?;
     let token = v
@@ -614,6 +641,17 @@ mod tests {
         assert!(describe_ms_error(body).contains("授权码已过期"));
         let body = r#"{"error":"invalid_client","error_description":"AADSTS7000218: The request body must contain client_secret"}"#;
         assert!(describe_ms_error(body).contains("允许公共客户端流"));
+    }
+
+    #[test]
+    fn mc_login_errors() {
+        let body = r#"{"path":"/authentication/login_with_xbox","errorMessage":"Invalid app registration, see https://aka.ms/AppRegInfo for more information"}"#;
+        let msg = describe_mc_login_error(403, body);
+        assert!(msg.contains("白名单") && msg.contains("mce-reviewappid"), "{msg}");
+        let msg = describe_mc_login_error(401, r#"{"error":"UNAUTHORIZED"}"#);
+        assert!(msg.contains("401"), "{msg}");
+        let msg = describe_mc_login_error(500, r#"{"errorMessage":"boom"}"#);
+        assert!(msg.contains("500") && msg.contains("boom"), "{msg}");
     }
 
     #[test]

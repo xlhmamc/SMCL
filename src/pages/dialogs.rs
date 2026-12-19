@@ -526,7 +526,9 @@ fn microsoft_login(app: &mut App, ctx: &egui::Context, state: crate::app::MsLogi
                 ui.add_space(8.0);
                 widgets::hint_wrapped(
                     ui,
-                    "常见原因：账户未创建 Xbox 档案、未购买 Minecraft Java 版、网络无法访问 Microsoft 服务。",
+                    "常见原因：账户未创建 Xbox 档案、未购买 Minecraft Java 版、网络无法访问 Microsoft 服务；\
+                     若提示「不在第三方应用白名单」，需要为 Azure 客户端 ID 向 Mojang 提交白名单申请\
+                     （aka.ms/mce-reviewappid）。",
                 );
             }
         },
