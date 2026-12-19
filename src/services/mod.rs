@@ -14,6 +14,7 @@ pub mod log;
 pub mod modpack;
 pub mod modrinth;
 pub mod mods;
+pub mod msa;
 pub mod nbt;
 pub mod script;
 pub mod skin;

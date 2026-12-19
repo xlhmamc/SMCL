@@ -93,6 +93,16 @@ pub struct LoginForm {
     pub busy: bool,
 }
 
+/// 正版（Microsoft）登录弹窗状态
+#[derive(Clone, Debug)]
+pub struct MsLoginState {
+    /// true = 已打开浏览器，正在等回跳
+    pub waiting: bool,
+    pub error: String,
+    /// 生成好的授权链接（浏览器没自动打开时可复制）
+    pub url: String,
+}
+
 pub enum ConfirmAction {
     DeleteAccount(String),
     DeleteMod(PathBuf),
@@ -105,6 +115,7 @@ pub enum Dialog {
     Folder(String),
     RenameInstance(String),
     Login(LoginForm),
+    MicrosoftLogin(MsLoginState),
     ModDetail,
     Confirm {
         title: String,
@@ -303,6 +314,22 @@ pub enum Event {
     UpdateChecked(Result<Option<crate::services::update::UpdateInfo>, String>),
     LoginOk(String, String, String, String),
     LoginFailed(String),
+    /// 正版（Microsoft）登录成功
+    MsaLoginOk {
+        username: String,
+        uuid: String,
+        access_token: String,
+        refresh_token: String,
+        expires_at: i64,
+    },
+    MsaLoginFailed(String),
+    /// 启动前静默续期得到的新令牌，回写配置
+    MsaTokenUpdated {
+        uuid: String,
+        access_token: String,
+        refresh_token: String,
+        expires_at: i64,
+    },
     /// 皮肤站拉取到的皮肤 PNG（账户 UUID, bytes）
     SkinBytes(String, Vec<u8>),
 }
@@ -348,6 +375,8 @@ pub struct App {
     pub cancel: Arc<AtomicBool>,
     pub scroll_logs_to_bottom: bool,
     pub account_busy: bool,
+    /// 正版登录的取消标志（每次登录新建一个）
+    pub msa_cancel: Arc<AtomicBool>,
     /// 日志过滤词与自动滚动
     pub log_filter: String,
     pub log_follow: bool,
@@ -416,6 +445,7 @@ impl App {
             cancel: Arc::new(AtomicBool::new(false)),
             scroll_logs_to_bottom: true,
             account_busy: false,
+            msa_cancel: Arc::new(AtomicBool::new(false)),
             log_filter: String::new(),
             log_follow: true,
             log_cache: None,
@@ -1317,7 +1347,9 @@ impl App {
                 {
                     self.set_skin_head(ctx, &a.uuid, &bytes);
                 }
-                if let Some(server) = a.yggdrasil_server_url.clone() {
+                if a.is_msa() {
+                    self.spawn_msa_skin_fetch(&a.uuid);
+                } else if let Some(server) = a.yggdrasil_server_url.clone() {
                     self.spawn_skin_fetch(a.uuid.clone(), server);
                 }
             }
@@ -1371,6 +1403,130 @@ impl App {
                         false,
                     )),
                 ),
+            }
+        });
+    }
+
+    /// 启动正版（Microsoft）登录：本地回环 + PKCE。
+    pub fn start_msa_login(&mut self) {
+        use crate::services::msa;
+        if self.account_busy {
+            self.toast("请先完成或取消当前登录");
+            return;
+        }
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(e) => {
+                self.dialog = Dialog::MicrosoftLogin(MsLoginState {
+                    waiting: false,
+                    error: format!("无法监听本地回环端口：{e}"),
+                    url: String::new(),
+                });
+                return;
+            }
+        };
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        let (verifier, challenge) = msa::pkce_pair();
+        let state = msa::random_state();
+        let url = msa::authorize_url(port, &challenge, &state);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.msa_cancel = cancel.clone();
+        self.account_busy = true;
+        self.dialog = Dialog::MicrosoftLogin(MsLoginState {
+            waiting: true,
+            error: String::new(),
+            url: url.clone(),
+        });
+        self.log(format!("正版登录授权链接：{url}"));
+        if !crate::services::system::open_url(&url) {
+            self.log("未能自动打开浏览器，请复制授权链接到浏览器中打开");
+        } else {
+            self.log("已打开 Microsoft 登录页，等待浏览器回调...");
+        }
+        let tx = self.tx.clone();
+        let base = config::base_dir();
+        std::thread::spawn(move || {
+            let run = || -> Result<(msa::LoginOutcome, msa::MsToken), String> {
+                let code =
+                    msa::wait_for_callback(&listener, &state, &cancel, msa::CALLBACK_TIMEOUT)?;
+                let ms = msa::exchange_code(&code, &verifier, port)?;
+                let outcome = msa::complete_login(&ms.access_token)?;
+                Ok((outcome, ms))
+            };
+            match run() {
+                Ok((outcome, ms)) => {
+                    // 正版皮肤：写缓存 + 生成头像
+                    if let Some(url) = outcome.profile.skin_url.clone() {
+                        if let Ok(bytes) = crate::services::http::get_bytes(&url) {
+                            if crate::services::skin::write_cache(
+                                &base,
+                                &outcome.profile.uuid,
+                                &bytes,
+                            )
+                            .is_some()
+                            {
+                                crate::app::emit(
+                                    &tx,
+                                    Event::SkinBytes(outcome.profile.uuid.clone(), bytes),
+                                );
+                            }
+                        }
+                    }
+                    crate::app::emit(
+                        &tx,
+                        Event::MsaLoginOk {
+                            username: outcome.profile.name.clone(),
+                            uuid: outcome.profile.uuid.clone(),
+                            access_token: outcome.mc_access_token.clone(),
+                            refresh_token: ms.refresh_token.clone(),
+                            expires_at: outcome.expires_at,
+                        },
+                    );
+                }
+                Err(e) => crate::app::emit(&tx, Event::MsaLoginFailed(e)),
+            }
+        });
+    }
+
+    /// 后台刷新正版账户皮肤（令牌过期时先静默续期再取档案）。
+    pub fn spawn_msa_skin_fetch(&self, uuid: &str) {
+        use crate::services::{http, msa, skin};
+        let Some(account) = self.cfg.accounts.iter().find(|a| a.uuid == uuid).cloned() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let base = config::base_dir();
+        std::thread::spawn(move || {
+            let fetch = |token: &str| -> Result<Option<Vec<u8>>, String> {
+                match msa::profile(token)? {
+                    Some(p) => match p.skin_url {
+                        Some(url) => Ok(Some(http::get_bytes(&url)?)),
+                        None => Ok(None),
+                    },
+                    None => Ok(None),
+                }
+            };
+            let mut result = fetch(&account.access_token);
+            if result.is_err() && !account.refresh_token.is_empty() {
+                if let Ok((token, expires_at, refresh)) =
+                    msa::refresh_minecraft(&account.refresh_token)
+                {
+                    crate::app::emit(
+                        &tx,
+                        Event::MsaTokenUpdated {
+                            uuid: account.uuid.clone(),
+                            access_token: token.clone(),
+                            refresh_token: refresh,
+                            expires_at,
+                        },
+                    );
+                    result = fetch(&token);
+                }
+            }
+            if let Ok(Some(png)) = result {
+                if skin::write_cache(&base, &account.uuid, &png).is_some() {
+                    crate::app::emit(&tx, Event::SkinBytes(account.uuid.clone(), png));
+                }
             }
         });
     }
@@ -1582,6 +1738,66 @@ impl App {
                 }
                 Event::SkinBytes(uuid, bytes) => {
                     self.set_skin_head(ctx, &uuid, &bytes);
+                }
+                Event::MsaLoginOk {
+                    username,
+                    uuid,
+                    access_token,
+                    refresh_token,
+                    expires_at,
+                } => {
+                    self.account_busy = false;
+                    let account = crate::services::config::AccountModel {
+                        username: username.clone(),
+                        uuid: uuid.clone(),
+                        access_token,
+                        account_type: "正版账户".to_owned(),
+                        yggdrasil_server_url: None,
+                        skin_path: None,
+                        refresh_token,
+                        token_expires_at: expires_at,
+                    };
+                    self.cfg.accounts.retain(|a| a.uuid != uuid);
+                    self.cfg.accounts.push(account);
+                    self.cfg.selected_account_uuid = Some(uuid.clone());
+                    self.mark_dirty();
+                    self.dialog = Dialog::None;
+                    self.log_line(LogLine::new(
+                        format!("正版登录成功：{username} ({uuid})"),
+                        "@.launcher.Account",
+                        LogLevel::Info,
+                        false,
+                    ));
+                    self.toast(format!("已添加正版账户 {username}"));
+                }
+                Event::MsaLoginFailed(message) => {
+                    self.account_busy = false;
+                    if message.contains("已取消") {
+                        self.log("正版登录已取消");
+                        repaint = true;
+                        continue;
+                    }
+                    if let Dialog::MicrosoftLogin(state) = &mut self.dialog {
+                        state.waiting = false;
+                        state.error = message.clone();
+                    } else {
+                        self.toast(format!("正版登录失败：{message}"));
+                    }
+                    self.log_error(format!("正版登录失败：{message}"));
+                }
+                Event::MsaTokenUpdated {
+                    uuid,
+                    access_token,
+                    refresh_token,
+                    expires_at,
+                } => {
+                    if let Some(account) = self.cfg.accounts.iter_mut().find(|a| a.uuid == uuid) {
+                        account.access_token = access_token;
+                        account.refresh_token = refresh_token;
+                        account.token_expires_at = expires_at;
+                        self.mark_dirty();
+                        self.log("正版令牌已自动续期");
+                    }
                 }
                 Event::Mods(rows, compat, installed) => {
                     self.inst.mods = rows;
@@ -1868,6 +2084,8 @@ impl App {
                         account_type: "LittleSkin".to_owned(),
                         yggdrasil_server_url: Some(server),
                         skin_path: None,
+                        refresh_token: String::new(),
+                        token_expires_at: 0,
                     };
                     self.cfg.accounts.retain(|a| a.uuid != uuid);
                     self.cfg.accounts.push(account);
@@ -2130,10 +2348,7 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let account = self.cfg.selected_account().cloned();
                         let (name, kind) = match &account {
-                            Some(a) => (
-                                a.username.clone(),
-                                if a.is_offline() { "离线账户" } else { "外置登录" }.to_owned(),
-                            ),
+                            Some(a) => (a.username.clone(), a.kind_label().to_owned()),
                             None => ("未登录账号".to_owned(), "点击添加账户".to_owned()),
                         };
                         let face = account

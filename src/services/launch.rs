@@ -372,6 +372,11 @@ pub fn build(req: LaunchRequest, log: &mut Vec<LogLine>) -> Result<LaunchPlan, S
     );
     args.push("--userType".into());
     args.push(req.account.user_type().to_owned());
+    if req.account.is_msa() {
+        // 正版（MSA）会话的标准附带参数；离线/外置保持原样
+        args.push("--userProperties".into());
+        args.push("{}".into());
+    }
     args.push("--versionType".into());
     args.push("SMCL_Launcher".into());
 

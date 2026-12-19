@@ -1,4 +1,4 @@
-//! 账户页：离线账户管理 + 外置（LittleSkin）登录入口。正版 Microsoft 登录暂未接入。
+//! 账户页：离线账户、LittleSkin 外置登录与正版（Microsoft）登录。
 
 use eframe::egui::{self, Align, Color32, Layout, ScrollArea, Sense, Ui, Vec2};
 
@@ -13,7 +13,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
             widgets::galley(ui, "账户管理", 24.0, NAVY, true, 400.0);
             widgets::galley(
                 ui,
-                "离线账户可直接启动游戏并可换本地皮肤；LittleSkin 提供外置皮肤与皮肤站认证。头像一律取皮肤头部（外置账户读皮肤站皮肤）。正版（Microsoft）登录暂未接入。",
+                "离线账户可直接启动游戏并可换本地皮肤；LittleSkin 提供外置皮肤与皮肤站认证；正版账户走 Microsoft OAuth 登录（浏览器授权，令牌只存本机）。头像一律取皮肤头部。",
                 F_CAPTION,
                 MUTED_SOFT,
                 false,
@@ -54,13 +54,12 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                     busy: false,
                 });
             }
-            widgets::button(
+            if widgets::button(
                 ui,
-                Btn::new("+ 正版账户（暂未支持）", BtnKind::White)
-                    .h(40.0)
-                    .w(186.0)
-                    .enabled(false),
-            );
+                Btn::new("+ 正版账户（Microsoft）", BtnKind::Secondary).h(40.0).w(196.0),
+            ) {
+                app.start_msa_login();
+            }
         });
         ui.add_space(8.0);
         widgets::note(
@@ -166,7 +165,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 widgets::galley(ui, &account.username, F_BODY, NAVY, true, 240.0);
-                                widgets::badge(ui, &account.account_type, badge_fill, INK);
+                                widgets::badge(ui, account.kind_label(), badge_fill, INK);
                                 if selected {
                                     widgets::badge(ui, "当前", CYAN, NAVY);
                                 }
@@ -181,10 +180,19 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                                 ),
                                 _ => String::new(),
                             };
+                            let skin_tag = if !app.skin_heads.contains_key(&account.uuid) {
+                                ""
+                            } else if account.is_msa() {
+                                "　·　正版皮肤"
+                            } else {
+                                "　·　皮肤站皮肤"
+                            };
                             widgets::galley(
                                 ui,
                                 &if offline {
                                     format!("UUID {}{}", short_uuid(&account.uuid), skin_note)
+                                } else if account.is_msa() {
+                                    format!("UUID {}{}", short_uuid(&account.uuid), skin_tag)
                                 } else {
                                     format!(
                                         "{}　·　UUID {}{}",
@@ -193,11 +201,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                                             .clone()
                                             .unwrap_or_else(|| "外置登录".to_owned()),
                                         short_uuid(&account.uuid),
-                                        if app.skin_heads.contains_key(&account.uuid) {
-                                            "　·　皮肤站皮肤"
-                                        } else {
-                                            ""
-                                        }
+                                        skin_tag
                                     )
                                 },
                                 F_CAPTION,
@@ -251,7 +255,10 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                                 ui,
                                 Btn::new("刷新皮肤", BtnKind::Secondary).h(30.0).small(),
                             ) {
-                                if let Some(server) = account.yggdrasil_server_url.clone() {
+                                if account.is_msa() {
+                                    app.spawn_msa_skin_fetch(&account.uuid);
+                                    app.toast("正在从 Mojang 刷新正版皮肤...");
+                                } else if let Some(server) = account.yggdrasil_server_url.clone() {
                                     app.spawn_skin_fetch(account.uuid.clone(), server);
                                     app.toast("正在从皮肤站刷新皮肤...");
                                 }

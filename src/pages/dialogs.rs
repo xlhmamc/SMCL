@@ -26,6 +26,7 @@ pub fn ui(app: &mut App, ctx: &egui::Context) {
         Dialog::SkinFile { uuid, dir, selected } => skin_file(app, ctx, &uuid, &dir, &selected),
         Dialog::RenameInstance(name) => rename_instance(app, ctx, name),
         Dialog::Login(form) => login(app, ctx, form),
+        Dialog::MicrosoftLogin(state) => microsoft_login(app, ctx, state),
         Dialog::Confirm {
             title,
             text,
@@ -474,6 +475,92 @@ fn login(app: &mut App, ctx: &egui::Context, form: LoginForm) {
         password,
         error,
         busy,
+    });
+}
+
+/// 正版（Microsoft）登录弹窗：等待浏览器回跳 / 失败提示。
+fn microsoft_login(app: &mut App, ctx: &egui::Context, state: crate::app::MsLoginState) {
+    let mut retry = false;
+    let mut reopen = false;
+    let mut cancel = false;
+    let waiting = state.waiting;
+    let url = state.url.clone();
+
+    let (modal_result, _) = widgets::modal(
+        ctx,
+        ModalSpec {
+            id: "dlg_ms_login",
+            title: "正版账户登录（Microsoft）",
+            width: 560.0,
+            max_height: 480.0,
+            height: 420.0,
+        },
+        |ui| {
+            if waiting {
+                widgets::hint_wrapped(
+                    ui,
+                    "已在浏览器中打开 Microsoft 登录页。请用要绑定的 Microsoft 账户登录并同意权限，\
+                     完成后本窗口会自动关闭；登录页提示「登录成功」后即可回到启动器。",
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    widgets::galley(ui, "正在等待浏览器回调…", F_SMALL, INK, true, 300.0);
+                });
+                ui.add_space(6.0);
+                widgets::hint_wrapped(ui, "浏览器没有打开？复制下面的链接到浏览器中访问：");
+                let mut copy_url = url.clone();
+                widgets::field(ui, "", &mut copy_url, "授权链接");
+                ui.add_space(4.0);
+                if widgets::button(ui, Btn::new("复制链接", BtnKind::Secondary).h(32.0).small()) {
+                    ui.ctx().copy_text(url.clone());
+                    app.toast("已复制授权链接");
+                }
+                ui.add_space(8.0);
+                widgets::note(
+                    ui,
+                    "只请求 XboxLive.signin 与 offline_access（用于续期）；令牌保存在本机 config.json，\
+                     不会上传到任何第三方。",
+                );
+            } else {
+                widgets::error_text(ui, &state.error);
+                ui.add_space(8.0);
+                widgets::hint_wrapped(
+                    ui,
+                    "常见原因：账户未创建 Xbox 档案、未购买 Minecraft Java 版、网络无法访问 Microsoft 服务。",
+                );
+            }
+        },
+        |ui| {
+            if waiting {
+                if widgets::button(ui, Btn::new("重新打开浏览器", BtnKind::Secondary).h(40.0)) {
+                    reopen = true;
+                }
+            } else if widgets::button(ui, Btn::new("重试", BtnKind::Accent).h(40.0)) {
+                retry = true;
+            }
+            if widgets::button(ui, Btn::new("取消", BtnKind::Secondary).h(40.0)) {
+                cancel = true;
+            }
+        },
+    );
+
+    if cancel || matches!(modal_result, ModalResult::Closed) {
+        // 通知后台线程停止等待回调
+        app.msa_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        app.account_busy = false;
+        return;
+    }
+    if reopen {
+        system::open_url(&url);
+    }
+    if retry {
+        app.start_msa_login();
+        return;
+    }
+    app.dialog = Dialog::MicrosoftLogin(crate::app::MsLoginState {
+        waiting,
+        error: state.error.clone(),
+        url,
     });
 }
 

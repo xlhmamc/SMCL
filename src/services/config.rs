@@ -20,6 +20,12 @@ pub struct AccountModel {
     pub yggdrasil_server_url: Option<String>,
     #[serde(rename = "SkinPath")]
     pub skin_path: Option<String>,
+    /// 正版（Microsoft）刷新令牌；离线/外置账户为空
+    #[serde(rename = "RefreshToken")]
+    pub refresh_token: String,
+    /// Minecraft 访问令牌过期时间（Unix 秒），0 = 未知
+    #[serde(rename = "TokenExpiresAt")]
+    pub token_expires_at: i64,
 }
 
 impl Default for AccountModel {
@@ -31,6 +37,8 @@ impl Default for AccountModel {
             account_type: "离线账户".to_owned(),
             yggdrasil_server_url: None,
             skin_path: None,
+            refresh_token: String::new(),
+            token_expires_at: 0,
         }
     }
 }
@@ -44,6 +52,24 @@ impl AccountModel {
             account_type: "离线账户".to_owned(),
             yggdrasil_server_url: None,
             skin_path: None,
+            refresh_token: String::new(),
+            token_expires_at: 0,
+        }
+    }
+
+    /// 正版（Microsoft）账户
+    pub fn is_msa(&self) -> bool {
+        self.account_type == "正版账户"
+    }
+
+    /// 账户类型的展示短名
+    pub fn kind_label(&self) -> &'static str {
+        if self.is_offline() {
+            "离线账户"
+        } else if self.is_msa() {
+            "正版账户"
+        } else {
+            "外置登录"
         }
     }
 

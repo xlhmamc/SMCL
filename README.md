@@ -8,8 +8,9 @@
 把 UI 层换成自绘的中英混排界面，并按 `ba-frontend-style` 技能统一了配色、按钮、卡片、
 设置外壳与弹窗结构。
 
-> 正版（Microsoft OAuth）登录按需求**未接入**；离线账户与外置登录（LittleSkin / Yggdrasil）
-> 可用。启动器本身不附带游戏，Minecraft 需要用户自行安装或通过「下载」页安装。
+> 支持离线账户（可换本地皮肤）、外置登录（LittleSkin / Yggdrasil）与**正版 Microsoft 登录**
+> （OAuth2 授权码 + PKCE，浏览器授权，本地回环收回调）。启动器本身不附带游戏，
+> Minecraft 需要用户自行安装或通过「下载」页安装。
 
 ---
 
@@ -115,7 +116,7 @@ cargo build --release
 | --- | --- | --- |
 | 离线账户（含标准 v3 离线 UUID） | ✅ | `MD5("OfflinePlayer:"+name)` 后强制 v3 位，与服务端离线验证一致 |
 | 外置登录（LittleSkin / Yggdrasil） | ✅ | 新增密码掩码输入与错误提示；令牌仅用于本次会话配置 |
-| 正版（Microsoft）登录 | ⛔ | 按要求本期不做；界面保留禁用按钮并注明「暂未支持」 |
+| **正版（Microsoft）登录** | ✅ | 授权码 + PKCE（本地回环 `127.0.0.1:0` + `system::open_url` 拉起浏览器）；令牌链 `authorize → token → user.auth.xboxlive.com → xsts.auth.xboxlive.com → login_with_xbox → entitlements/mcstore → minecraft/profile`；XSTS 错误码（无 Xbox 档案 / 未成年 / 地区 / 成人验证）与「未购买游戏」「无档案名」分别给出中文提示；写 `RefreshToken` / `TokenExpiresAt` 到 `config.json`；启动前 5 分钟内自动静默续期（失败则中止启动并提示重新登录）；正版皮肤取档案里 `state=ACTIVE` 的 `skins[].url` 作为头像 |
 | **离线账户换皮肤** | ✅ | 账户行「皮肤」→ 内置 PNG 选择器（64×64 / 64×32 / 整数倍高清）；写入 `SkinPath`，头像立即换成皮肤头部（基础层 + 帽子层 alpha 叠加） |
 | **皮肤头像** | ✅ | 离线账户读本地皮肤，外置账户拉 `sessionserver/session/minecraft/profile/<uuid>` 的 `textures.SKIN.url` 并缓存到 `<数据目录>/skins/<uuid>.png`；顶栏胶囊、账户列表、主页入口卡统一用头部贴图，取不到才退回字母头像 |
 | **离线皮肤进游戏** | ✅ | 启动/应用时写入 `CustomSkinLoader/LocalSkin/skins/<用户名>.png` + `CustomSkinLoader.json`（LocalSkin 本地加载器），mods 里没有就按实例的 MC 版本 + 加载器从 Modrinth 装 `CustomSkinLoader`（Forge/NeoForge 选 ForgeV2、Fabric/Quilt 选 Fabric 构建），并缓存到 `<数据目录>/cache/`；实测 1.20.1 Forge 进世界后角色即为自定义皮肤 |
@@ -234,7 +235,7 @@ cargo build --release
 | 实例复制/删除 | 复制时递归拷贝并跳过日志、natives、备份，JSON `id` 同步改写；删除为整目录删除，确认弹窗明确提示存档会一起删除。 |
 | 损坏文件预检 | 启动前检查客户端 Jar 与所有启用模组的 zip 结构，损坏时在控制台给出文件名与修复入口；诊断规则新增「jar 文件损坏」。 |
 
-仍未纳入：Microsoft 正版登录（需要自建 Azure 客户端 ID）、WebDAV/云同步、Terracotta 联机、
+仍未纳入：authlib-injector 注入（LittleSkin 的皮肤目前走本地皮肤通道带入游戏）、WebDAV/云同步、Terracotta 联机、
 `servers.dat` 可视化编辑、启动器自更新、CurseForge/MultiMC 格式整合包（仅 Modrinth `.mrpack`）。
 
 ### 设置项（对齐 HMCL）
@@ -315,6 +316,7 @@ smcl --install <版本> [0|1|2]       # 命令行安装原版（验证下载管�
 smcl --probe-neoforge <mc>          # 列出 NeoForge 版本（含安装器直链）
 smcl --install-neoforge <mc> <ver>  # 命令行安装 NeoForge 实例
 smcl --probe-skin <uuid> [server]   # 拉取外置账户皮肤并校验/写出 PNG
+smcl --probe-msa [timeout]          # 打印正版授权链接并等待回环回调，跑完整条认证链
 SMCL_START_PAGE=download|instance|settings|...   # 启动后直接定位页面（开发/截图用）
 SMCL_WINDOW_SIZE=960x640            # 覆盖初始窗口尺寸（窄窗口验收）
 ```
@@ -322,6 +324,11 @@ SMCL_WINDOW_SIZE=960x640            # 覆盖初始窗口尺寸（窄窗口验收
 ---
 
 ## 验证记录
+
+- 正版登录（v0.4.0）：`cargo test` 15 项（PKCE 对齐 RFC 7636 测试向量、回环回调解析/state 校验/忽略 favicon、
+  错误码映射、档案皮肤挑选、本地回环起停）；用真实 Azure 客户端跑通「打开授权页 → 回环收到 code →
+  换令牌」，故意投喂假 code 时 Azure 返回的 `AADSTS7000012` 被解析成中文提示并显示在弹窗里；
+  取消后后台线程立即退出、不再弹错误提示。真机完整登录（需用户交互）由账户持有人验证。
 
 - 皮肤（v0.3.5）：`--probe-skin 0feb8215…` 从 LittleSkin 取到 2052 字节 64×64 皮肤；账户页两张头像分别显示本地皮肤与皮肤站皮肤；
   离线皮肤写入 `1.20.1-forge-47.1.84` 后启动，CustomSkinLoader 14.28-ForgeV2 加载成功，创造新世界 F5 第三人称确认角色为所换皮肤（写入即生效）；
@@ -383,7 +390,7 @@ src/
   fx.rs           点击光效（蓝盘/双弧环/三角碎片）与鼠标拖尾
   pages/          home / download / instance / settings / accounts / dialogs
   services/       config / http / download / version / launch / loader / mods / modrinth /
-                  java / system / log / auth / skin / fabric_ver / app_info
+                  java / system / log / auth / skin / msa / fabric_ver / app_info
 assets/
   brand/smcl-logo.png   主标题标志（生成器导出）
   fonts/smcl-sans.ttf   中文子集（含 LICENSE.txt）

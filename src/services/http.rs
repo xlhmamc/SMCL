@@ -181,6 +181,104 @@ pub fn post_json(url: &str, body: &str) -> Result<String, String> {
         .map_err(|e| format!("{url}: {e}"))
 }
 
+/// 表单 POST（`application/x-www-form-urlencoded`）。OAuth 令牌端点用。
+/// 不把 4xx/5xx 当传输错误，返回 `(状态码, 响应体)`，便于读取 `error_description`。
+pub fn post_form_status(url: &str, form: &str) -> Result<(u16, String), String> {
+    let (_, api_agent) = agent_pair();
+    let resp = api_agent
+        .post(url)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Accept", "application/json")
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .send(form)
+        .map_err(|e| format!("{url}: {e}"))?;
+    let status = resp.status().as_u16();
+    let body = resp
+        .into_body()
+        .read_to_string()
+        .map_err(|e| format!("{url}: {e}"))?;
+    Ok((status, body))
+}
+
+/// JSON POST，可带 Bearer，返回 `(状态码, 响应体)`（Xbox / Minecraft API 用）。
+pub fn post_json_status(
+    url: &str,
+    body: &str,
+    bearer: Option<&str>,
+) -> Result<(u16, String), String> {
+    let (_, api_agent) = agent_pair();
+    let mut req = api_agent
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json");
+    if let Some(token) = bearer {
+        req = req.header("Authorization", &format!("Bearer {token}"));
+    }
+    let resp = req
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .send(body)
+        .map_err(|e| format!("{url}: {e}"))?;
+    let status = resp.status().as_u16();
+    let text = resp
+        .into_body()
+        .read_to_string()
+        .map_err(|e| format!("{url}: {e}"))?;
+    Ok((status, text))
+}
+
+/// GET，可带 Bearer，返回 `(状态码, 响应体)`（404 用来判断"没有 Minecraft 档案"）。
+pub fn get_status(url: &str, bearer: Option<&str>) -> Result<(u16, String), String> {
+    let (_, api_agent) = agent_pair();
+    let mut req = api_agent.get(url).header("Accept", "application/json");
+    if let Some(token) = bearer {
+        req = req.header("Authorization", &format!("Bearer {token}"));
+    }
+    let resp = req
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .call()
+        .map_err(|e| format!("{url}: {e}"))?;
+    let status = resp.status().as_u16();
+    let text = resp
+        .into_body()
+        .read_to_string()
+        .map_err(|e| format!("{url}: {e}"))?;
+    Ok((status, text))
+}
+
+/// 表单字段转义（`application/x-www-form-urlencoded`）。
+pub fn form_encode(pairs: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        out.push_str(&pct(k));
+        out.push('=');
+        out.push_str(&pct(v));
+    }
+    out
+}
+
+fn pct(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 pub fn get_json(url: &str) -> Result<serde_json::Value, String> {
     let text = get_string(url)?;
     serde_json::from_str(&text).map_err(|e| format!("{url}: JSON 解析失败: {e}"))

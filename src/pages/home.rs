@@ -349,29 +349,32 @@ fn checklist(app: &mut App, ui: &mut Ui) {
     });
 
     // 账号
-    let has_account = app.cfg.selected_account().is_some();
+    let account = app.cfg.selected_account().cloned();
+    let has_account = account.is_some();
+    let (acc_ok, acc_warn, acc_hint) = match &account {
+        None => (false, false, "添加离线账户即可启动".to_owned()),
+        Some(a) if a.is_msa() => {
+            let now = crate::services::msa::now_ts();
+            if a.refresh_token.is_empty() {
+                (false, true, "正版登录已失效，请到账户页重新登录".to_owned())
+            } else if a.token_expires_at > now + 300 {
+                (true, false, "正版令牌有效（过期后启动前自动续期）".to_owned())
+            } else {
+                (true, false, "正版令牌将在启动前自动续期".to_owned())
+            }
+        }
+        Some(a) if a.is_offline() => (true, false, "离线 UUID 按 v3 规则生成".to_owned()),
+        Some(_) => (true, false, "外置登录：Yggdrasil 认证令牌".to_owned()),
+    };
     items.push(Item {
-        ok: has_account,
-        warn: false,
+        ok: acc_ok || (has_account && !acc_warn),
+        warn: acc_warn,
         text: if has_account {
             format!("账户 {}", app.selected_account_name())
         } else {
             "未选择游戏账户".to_owned()
         },
-        hint: if has_account {
-            if app
-                .cfg
-                .selected_account()
-                .map(|a| a.is_offline())
-                .unwrap_or(true)
-            {
-                "离线 UUID 按 v3 规则生成".to_owned()
-            } else {
-                "外置登录：Yggdrasil 认证令牌".to_owned()
-            }
-        } else {
-            "添加离线账户即可启动".to_owned()
-        },
+        hint: acc_hint,
         page: Some(Page::Accounts),
     });
 
@@ -738,6 +741,75 @@ impl App {
 
         std::thread::spawn(move || {
             let mut lines = Vec::new();
+            let mut req = req;
+            // 正版令牌：过期或临期（5 分钟内）先静默续期
+            if req.account.is_msa() {
+                let now = crate::services::msa::now_ts();
+                if req.account.token_expires_at == 0 || req.account.token_expires_at <= now + 300 {
+                    lines.push(crate::services::log::LogLine::new(
+                        "正版令牌已过期或临近过期，正在静默续期...",
+                        "@.launcher.Account",
+                        crate::services::log::LogLevel::Info,
+                        false,
+                    ));
+                    if req.account.refresh_token.is_empty() {
+                        for l in lines {
+                            crate::app::emit(&tx, crate::app::Event::Log(l));
+                        }
+                        crate::app::emit(
+                            &tx,
+                            crate::app::Event::Log(crate::services::log::LogLine::error(
+                                "正版登录已失效（没有可用的刷新令牌），请在账户页重新登录",
+                            )),
+                        );
+                        crate::app::emit(
+                            &tx,
+                            crate::app::Event::Toast("正版登录已失效，请重新登录".to_owned()),
+                        );
+                        crate::app::emit(&tx, crate::app::Event::GameExit(-1));
+                        return;
+                    }
+                    match crate::services::msa::refresh_minecraft(&req.account.refresh_token) {
+                        Ok((token, expires_at, refresh)) => {
+                            req.account.access_token = token.clone();
+                            req.account.token_expires_at = expires_at;
+                            req.account.refresh_token = refresh.clone();
+                            crate::app::emit(
+                                &tx,
+                                crate::app::Event::MsaTokenUpdated {
+                                    uuid: req.account.uuid.clone(),
+                                    access_token: token,
+                                    refresh_token: refresh,
+                                    expires_at,
+                                },
+                            );
+                            lines.push(crate::services::log::LogLine::new(
+                                "正版令牌已续期",
+                                "@.launcher.Account",
+                                crate::services::log::LogLevel::Info,
+                                false,
+                            ));
+                        }
+                        Err(e) => {
+                            for l in lines {
+                                crate::app::emit(&tx, crate::app::Event::Log(l));
+                            }
+                            crate::app::emit(
+                                &tx,
+                                crate::app::Event::Log(crate::services::log::LogLine::error(
+                                    format!("正版令牌续期失败：{e}，请在账户页重新登录"),
+                                )),
+                            );
+                            crate::app::emit(
+                                &tx,
+                                crate::app::Event::Toast("正版令牌续期失败，请重新登录".to_owned()),
+                            );
+                            crate::app::emit(&tx, crate::app::Event::GameExit(-1));
+                            return;
+                        }
+                    }
+                }
+            }
             // 账户皮肤：写进实例的 CustomSkinLoader 本地皮肤（离线用 SkinPath，外置用皮肤站缓存）
             let skin_src: Option<(String, Vec<u8>)> = if req.account.is_offline() {
                 req.account.skin_path.clone().and_then(|p| {

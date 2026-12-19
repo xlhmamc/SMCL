@@ -214,6 +214,52 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    // 诊断：`smcl --probe-msa [timeout_secs]` 走正版登录（打印授权链接，等待浏览器回调后完成认证链）
+    if std::env::args().nth(1).as_deref() == Some("--probe-msa") {
+        let secs: u64 = std::env::args()
+            .nth(2)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(300);
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(e) => {
+                println!("ERR 无法监听本地端口：{e}");
+                return Ok(());
+            }
+        };
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        let (verifier, challenge) = services::msa::pkce_pair();
+        let state = services::msa::random_state();
+        let url = services::msa::authorize_url(port, &challenge, &state);
+        println!("在浏览器打开这个链接完成登录（{secs} 秒内）：\n{url}");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let result = (|| -> Result<(), String> {
+            let code = services::msa::wait_for_callback(
+                &listener,
+                &state,
+                &cancel,
+                std::time::Duration::from_secs(secs),
+            )?;
+            println!("已收到授权码（{} 字符）", code.len());
+            let ms = services::msa::exchange_code(&code, &verifier, port)?;
+            println!("Microsoft 令牌：access {} 字符，refresh {} 字符",
+                ms.access_token.len(), ms.refresh_token.len());
+            let outcome = services::msa::complete_login(&ms.access_token)?;
+            println!(
+                "OK 档案 {} ({})，MC 令牌 {} 字符，皮肤 {}",
+                outcome.profile.name,
+                outcome.profile.uuid,
+                outcome.mc_access_token.len(),
+                outcome.profile.skin_url.as_deref().unwrap_or("无")
+            );
+            Ok(())
+        })();
+        if let Err(e) = result {
+            println!("ERR {e}");
+        }
+        return Ok(());
+    }
+
     // 诊断：`smcl --probe-skin <uuid> [server]` 拉取外置账户皮肤并写出 PNG
     if std::env::args().nth(1).as_deref() == Some("--probe-skin") {
         let uuid = std::env::args().nth(2).unwrap_or_default();

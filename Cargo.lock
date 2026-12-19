@@ -2284,11 +2284,12 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "smcl"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "eframe",
  "flate2",
+ "getrandom 0.4.4",
  "image",
  "md5",
  "rustls",
