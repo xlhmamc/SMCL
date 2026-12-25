@@ -292,19 +292,12 @@ fn folder(app: &mut App, ctx: &egui::Context, path: String) {
 }
 
 fn rename_instance(app: &mut App, ctx: &egui::Context, old: String) {
-    let mut input = app
-        .acct
-        .editing
-        .as_ref()
-        .map(|(_, n)| n.clone())
-        .unwrap_or_else(|| old.clone());
-    // 复用 acct.editing 保存重命名草稿（键值固定为 "__rename__"）
-    if let Some((key, value)) = app.acct.editing.clone() {
-        if key == "__rename__" {
-            input = value;
-        }
-    }
-    let mut error = String::new();
+    // 复用 acct.editing 保存重命名草稿（键值固定为 "__rename__"）。
+    // 草稿必须跨帧保留：每一帧都不能把输入框重置回旧名称，否则打字会被吞掉。
+    let mut input = match app.acct.editing.take() {
+        Some((key, value)) if key == "__rename__" => value,
+        _ => old.clone(),
+    };
     let mut accept = false;
     let mut cancel = false;
 
@@ -327,20 +320,11 @@ fn rename_instance(app: &mut App, ctx: &egui::Context, old: String) {
                 ui.available_width(),
             );
             ui.add_space(8.0);
-            let resp = widgets::field(ui, "新实例名称", &mut input, "例如 MyPack");
-            if resp.changed() {
-                app.acct.editing = Some(("__rename__".to_owned(), input.clone()));
-            }
+            widgets::field(ui, "新实例名称", &mut input, "例如 MyPack");
             widgets::hint_wrapped(
                 ui,
                 "版本目录、版本 JSON 与内部 id 会一起改名；名称不能与基础版本相同。",
             );
-            widgets::error_text(ui, &error);
-            if app.acct.editing.as_ref().map(|(k, _)| k.as_str()) == Some("__rename__") {
-                app.acct.editing = Some(("__rename__".to_owned(), input.clone()));
-            } else {
-                app.acct.editing = Some(("__rename__".to_owned(), input.clone()));
-            }
         },
         |ui| {
             if widgets::button(ui, Btn::new("确认重命名", BtnKind::Accent).h(40.0)) {
@@ -365,8 +349,7 @@ fn rename_instance(app: &mut App, ctx: &egui::Context, old: String) {
             return;
         }
         if let Err(e) = system::validate_name(&new_name, &old, system::LoaderKind::Vanilla) {
-            error = e;
-            app.toast(error.clone());
+            app.toast(e);
             app.acct.editing = Some(("__rename__".to_owned(), input));
             app.dialog = Dialog::RenameInstance(old);
             return;
@@ -391,12 +374,14 @@ fn rename_instance(app: &mut App, ctx: &egui::Context, old: String) {
             Err(e) => {
                 app.toast(format!("重命名失败：{e}"));
                 app.log_error(format!("重命名失败：{e}"));
-                app.acct.editing = None;
+                app.acct.editing = Some(("__rename__".to_owned(), input));
+                app.dialog = Dialog::RenameInstance(old);
             }
         }
         return;
     }
-    app.acct.editing = None;
+    // 仍在输入：保存草稿并保持弹窗
+    app.acct.editing = Some(("__rename__".to_owned(), input));
     app.dialog = Dialog::RenameInstance(old);
 }
 
