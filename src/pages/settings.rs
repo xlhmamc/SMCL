@@ -185,26 +185,55 @@ fn global_game(app: &mut App, ui: &mut Ui) {
     });
 
     group(ui, "游戏根目录", |ui| {
-        let mut root = app.cfg.minecraft_root.clone();
-        let resp = widgets::field(ui, "路径", &mut root, ".minecraft");
-        if resp.changed() {
-            app.cfg.minecraft_root = root.clone();
-            app.mark_dirty();
-        }
+        widgets::hint_wrapped(
+            ui,
+            "可以登记多个 .minecraft 目录，并在这里切换。切换只改变当前使用的目录，不会删除或移动任何游戏文件。",
+        );
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if widgets::button(ui, Btn::new("浏览...", BtnKind::Secondary).h(34.0)) {
-                app.dialog = Dialog::Folder(app.cfg.minecraft_root.clone());
+
+        let roots = app.cfg.minecraft_roots.clone();
+        let mut current = app.cfg.minecraft_root.clone();
+        if roots.is_empty() {
+            widgets::galley(ui, &current, F_SMALL, INK, true, ui.available_width());
+        } else if widgets::combo(
+            ui,
+            "game_root_select",
+            &mut current,
+            &roots,
+            |root| root.clone(),
+            ui.available_width(),
+        ) && current != app.cfg.minecraft_root
+        {
+            app.switch_game_root(current);
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if widgets::button(ui, Btn::new("添加目录...", BtnKind::Accent).h(34.0)) {
+                app.dialog = Dialog::AddGameRoot(app.cfg.minecraft_root.clone());
             }
             if widgets::button(ui, Btn::new("打开目录", BtnKind::Ghost).h(34.0)) {
                 system::open_path(std::path::Path::new(&app.cfg.minecraft_root));
             }
-            if widgets::button(ui, Btn::new("重新扫描", BtnKind::Primary).h(34.0)) {
+            if widgets::button(ui, Btn::new("重新扫描", BtnKind::Secondary).h(34.0)) {
                 app.refresh_versions();
                 app.refresh_java();
                 app.toast("已重新扫描游戏版本与 Java");
             }
+            if roots.len() > 1
+                && widgets::button(ui, Btn::new("移除当前目录", BtnKind::Secondary).h(34.0))
+            {
+                let root = app.cfg.minecraft_root.clone();
+                app.remove_game_root(&root);
+            }
         });
+        widgets::hint_wrapped(
+            ui,
+            &format!(
+                "已添加 {} 个目录；移除只会从 SMCL 列表中移除，目录本身和游戏文件不会受到影响。",
+                roots.len()
+            ),
+        );
     });
 
     group(ui, "内存与 JVM", |ui| {

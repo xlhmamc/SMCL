@@ -22,7 +22,8 @@ pub fn ui(app: &mut App, ctx: &egui::Context) {
     let dialog = std::mem::replace(&mut app.dialog, Dialog::None);
     match dialog {
         Dialog::None => {}
-        Dialog::Folder(path) => folder(app, ctx, path),
+        Dialog::Folder(path) => folder(app, ctx, path, false),
+        Dialog::AddGameRoot(path) => folder(app, ctx, path, true),
         Dialog::SkinFile { uuid, dir, selected } => skin_file(app, ctx, &uuid, &dir, &selected),
         Dialog::RenameInstance(name) => rename_instance(app, ctx, name),
         Dialog::Login(form) => login(app, ctx, form),
@@ -192,7 +193,7 @@ fn skin_file(app: &mut App, ctx: &egui::Context, uuid: &str, dir: &str, selected
     }
 }
 
-fn folder(app: &mut App, ctx: &egui::Context, path: String) {
+fn folder(app: &mut App, ctx: &egui::Context, path: String, add_root: bool) {
     let mut current = PathBuf::from(&path);
     if current.as_os_str().is_empty() {
         current = PathBuf::from(&app.cfg.minecraft_root);
@@ -205,7 +206,7 @@ fn folder(app: &mut App, ctx: &egui::Context, path: String) {
         ctx,
         ModalSpec {
             id: "dlg_folder",
-            title: "选择游戏根目录",
+            title: if add_root { "添加游戏根目录" } else { "选择游戏根目录" },
             width: 620.0,
             max_height: 520.0,
             height: 470.0,
@@ -261,7 +262,14 @@ fn folder(app: &mut App, ctx: &egui::Context, path: String) {
                 });
         },
         |ui| {
-            if widgets::button(ui, Btn::new("使用此目录", BtnKind::Accent).h(40.0)) {
+            if widgets::button(
+                ui,
+                Btn::new(
+                    if add_root { "添加并切换" } else { "使用此目录" },
+                    BtnKind::Accent,
+                )
+                .h(40.0),
+            ) {
                 accepted = true;
             }
             if widgets::button(ui, Btn::new("取消", BtnKind::Secondary).h(40.0)) {
@@ -274,20 +282,33 @@ fn folder(app: &mut App, ctx: &egui::Context, path: String) {
     }
 
     if let Some(next) = navigate {
-        app.dialog = Dialog::Folder(next.display().to_string());
+        app.dialog = if add_root {
+            Dialog::AddGameRoot(next.display().to_string())
+        } else {
+            Dialog::Folder(next.display().to_string())
+        };
         return;
     }
     if accepted {
         let chosen = current.display().to_string();
-        app.cfg.minecraft_root = chosen.clone();
-        app.mark_dirty();
-        app.log(format!("游戏根目录已切换为 {chosen}"));
-        app.refresh_versions();
-        app.refresh_java();
+        if add_root && app.cfg.has_game_root(&chosen) {
+            app.toast("该游戏根目录已经添加");
+        } else {
+            app.switch_game_root(chosen.clone());
+            app.toast(if add_root {
+                "已添加并切换游戏根目录"
+            } else {
+                "游戏根目录已切换"
+            });
+        }
         return;
     }
     if !cancelled {
-        app.dialog = Dialog::Folder(current.display().to_string());
+        app.dialog = if add_root {
+            Dialog::AddGameRoot(current.display().to_string())
+        } else {
+            Dialog::Folder(current.display().to_string())
+        };
     }
 }
 

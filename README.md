@@ -102,7 +102,7 @@ cargo build --release
 
 | 路径 | 说明 |
 | --- | --- |
-| `<启动器目录>/config.json` | 全局配置，字段名与原版 PascalCase 完全一致，可直接沿用旧配置 |
+| `<启动器目录>/config.json` | 全局配置，字段名与原版 PascalCase 完全一致，可直接沿用旧配置；`MinecraftRoot` 为当前目录，`MinecraftRoots` 保存已登记的多个游戏根目录 |
 | `<启动器目录>/smcl-latest.log` | 主日志（滚动覆盖） |
 | `<启动器目录>/logs/forge-install.log` | Forge 安装 / 下载诊断日志（超过 5 MB 轮转） |
 | `<游戏根>/versions/<实例>/` | 实例目录；`instance_settings.json` 保存该实例的独立内存/JVM/游戏参数 |
@@ -122,6 +122,7 @@ cargo build --release
 | **离线皮肤进游戏** | ✅ | 启动/应用时写入 `CustomSkinLoader/LocalSkin/skins/<用户名>.png` + `CustomSkinLoader.json`（LocalSkin 本地加载器），mods 里没有就按实例的 MC 版本 + 加载器从 Modrinth 装 `CustomSkinLoader`（Forge/NeoForge 选 ForgeV2、Fabric/Quilt 选 Fabric 构建），并缓存到 `<数据目录>/cache/`；实测 1.20.1 Forge 进世界后角色即为自定义皮肤 |
 | 外置登录皮肤进游戏 | ⚠️ | 未注入 authlib-injector，外置账户的皮肤靠上面的本地皮肤通道带入游戏（原版实例不写文件、静默跳过） |
 | 版本扫描（含隐藏继承原版） | ✅ | 识别 `inheritsFrom`，默认隐藏被加载器依赖的原版目录 |
+| 多游戏根目录 | ✅ | 设置页可添加、切换、重新扫描多个 `.minecraft` 目录；移除只从 SMCL 列表中移除，不删除磁盘文件 |
 | Java 自动发现 | ✅ | PATH、JAVA_HOME/JDK_HOME、各启动器 runtime、常见 JDK 目录；显示版本与路径 |
 | 原版安装 | ✅ | 版本 JSON → 客户端 Jar → 依赖库 → natives 分类包 → 资源索引与 objects，全部 SHA1 校验 |
 | Fabric 安装 | ✅ | profile JSON 改写 id、按 Maven 路径下载依赖库 |

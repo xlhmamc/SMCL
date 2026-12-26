@@ -113,6 +113,8 @@ pub enum ConfirmAction {
 pub enum Dialog {
     None,
     Folder(String),
+    /// 添加新的游戏根目录；确认后登记并切换到该目录。
+    AddGameRoot(String),
     RenameInstance(String),
     Login(LoginForm),
     MicrosoftLogin(MsLoginState),
@@ -407,7 +409,10 @@ impl App {
         crate::theme::configure_style(&cc.egui_ctx);
 
         let _ = REPAINT_CTX.set(cc.egui_ctx.clone());
-        let cfg = config::load();
+        let mut cfg = config::load();
+        if cfg.normalize_game_roots() {
+            config::save(&cfg);
+        }
         let (tx, rx) = channel();
 
         let logo = load_texture(&cc.egui_ctx, "smcl-logo", include_bytes!("../assets/brand/smcl-logo.png"));
@@ -592,6 +597,62 @@ impl App {
 
     pub fn mark_dirty(&mut self) {
         self.cfg_dirty = true;
+    }
+
+    /// 切换当前生效的 Minecraft 游戏根目录。
+    ///
+    /// 根目录变化后，旧目录的版本/实例状态不能继续留在界面中，必须清空并重新扫描，
+    /// 否则用户会看到旧目录的实例，却在新目录上启动或编辑它们。
+    pub fn switch_game_root(&mut self, root: impl Into<String>) {
+        let root = root.into().trim().to_owned();
+        if root.is_empty() {
+            return;
+        }
+        let changed = self.cfg.minecraft_root != root;
+        self.cfg.add_game_root(root.clone());
+        if !changed {
+            self.mark_dirty();
+            self.refresh_versions();
+            self.refresh_java();
+            return;
+        }
+
+        self.cfg.minecraft_root = root.clone();
+        self.cfg.selected_game_version = None;
+        self.selected_version = None;
+        self.versions.clear();
+        self.inst = InstanceState::default();
+        self.mark_dirty();
+        self.log(format!("游戏根目录已切换为 {root}"));
+        self.toast("正在扫描新的游戏根目录...");
+        self.refresh_versions();
+        self.refresh_java();
+    }
+
+    /// 从已登记列表中移除目录，并切换到剩余列表中的第一个目录。
+    /// 只修改配置列表，不删除目录内的游戏文件。
+    pub fn remove_game_root(&mut self, root: &str) {
+        if self.cfg.minecraft_roots.len() <= 1 || !self.cfg.has_game_root(root) {
+            self.toast("至少保留一个游戏根目录");
+            return;
+        }
+        let next = self
+            .cfg
+            .minecraft_roots
+            .iter()
+            .find(|candidate| *candidate != root)
+            .cloned()
+            .unwrap_or_else(|| self.cfg.minecraft_root.clone());
+        // 配置层禁止移除当前活动目录，因此先切换到另一个目录，再移除旧目录。
+        if self.cfg.minecraft_root == root {
+            self.switch_game_root(next);
+        }
+        if self.cfg.remove_game_root(root) {
+            self.mark_dirty();
+            self.toast("已移除游戏根目录（磁盘文件未删除）");
+        } else {
+            self.toast("无法移除当前游戏根目录");
+        }
     }
 
     // ---------------- 数据刷新 ----------------

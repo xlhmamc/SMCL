@@ -83,11 +83,19 @@ impl AccountModel {
     }
 }
 
+fn empty_game_roots() -> Vec<String> {
+    Vec::new()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherConfig {
     #[serde(rename = "MinecraftRoot")]
     pub minecraft_root: String,
+    /// 已登记的 Minecraft 游戏根目录；`MinecraftRoot` 始终表示当前选中目录。
+    /// 使用 Vec 保持与旧版单根目录配置兼容，并允许用户在设置页切换。
+    #[serde(rename = "MinecraftRoots", default = "empty_game_roots")]
+    pub minecraft_roots: Vec<String>,
     #[serde(rename = "SelectedGameVersion")]
     pub selected_game_version: Option<String>,
     #[serde(rename = "SelectedJavaPath")]
@@ -159,8 +167,10 @@ pub struct LauncherConfig {
 
 impl Default for LauncherConfig {
     fn default() -> Self {
+        let root = base_dir().join(".minecraft").to_string_lossy().into_owned();
         Self {
-            minecraft_root: base_dir().join(".minecraft").to_string_lossy().into_owned(),
+            minecraft_root: root.clone(),
+            minecraft_roots: vec![root],
             selected_game_version: None,
             selected_java_path: None,
             max_memory: "4096".to_owned(),
@@ -192,6 +202,88 @@ impl Default for LauncherConfig {
 }
 
 impl LauncherConfig {
+    /// 将旧版单根目录配置迁移为目录列表，并清理空值/重复项。
+    /// 返回值表示配置是否发生了变化，调用方可据此持久化迁移结果。
+    pub fn normalize_game_roots(&mut self) -> bool {
+        let before = self.minecraft_roots.clone();
+        let active = self.minecraft_root.trim().to_owned();
+        let mut roots = Vec::new();
+        for root in self.minecraft_roots.iter().chain(std::iter::once(&active)) {
+            let root = root.trim();
+            if root.is_empty() {
+                continue;
+            }
+            let duplicate = roots.iter().any(|item: &String| {
+                if cfg!(windows) {
+                    item.eq_ignore_ascii_case(root)
+                } else {
+                    item == root
+                }
+            });
+            if !duplicate {
+                roots.push(root.to_owned());
+            }
+        }
+        if roots.is_empty() {
+            roots.push(base_dir().join(".minecraft").to_string_lossy().into_owned());
+        }
+        if !roots.iter().any(|root| {
+            if cfg!(windows) {
+                root.eq_ignore_ascii_case(&self.minecraft_root)
+            } else {
+                root == &self.minecraft_root
+            }
+        }) {
+            self.minecraft_root = roots[0].clone();
+        }
+        let changed = before != roots || self.minecraft_root != active;
+        self.minecraft_roots = roots;
+        changed
+    }
+
+    fn same_root(a: &str, b: &str) -> bool {
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    }
+
+    /// 返回当前目录是否已登记。
+    pub fn has_game_root(&self, root: &str) -> bool {
+        self.minecraft_roots.iter().any(|item| Self::same_root(item, root))
+    }
+
+    /// 登记一个游戏根目录。返回值表示列表是否发生变化。
+    pub fn add_game_root(&mut self, root: impl Into<String>) -> bool {
+        let root = root.into().trim().to_owned();
+        if root.is_empty() || self.has_game_root(&root) {
+            return false;
+        }
+        self.minecraft_roots.push(root);
+        true
+    }
+
+    /// 移除已登记的目录；不会删除磁盘上的任何文件。
+    /// 当前目录不能被直接移除，调用方应先切换到另一个目录。
+    pub fn remove_game_root(&mut self, root: &str) -> bool {
+        // 当前目录必须先切换，避免界面仍在使用已移除的根目录。
+        if self.minecraft_roots.len() <= 1
+            || !self.has_game_root(root)
+            || Self::same_root(root, &self.minecraft_root)
+        {
+            return false;
+        }
+        self.minecraft_roots.retain(|item| {
+            if cfg!(windows) {
+                !item.eq_ignore_ascii_case(root)
+            } else {
+                item != root
+            }
+        });
+        true
+    }
+
     /// 生效内存（MB）：非法值回落到 4096。
     pub fn memory_mb(&self) -> i64 {
         self.max_memory.trim().parse::<i64>().unwrap_or(4096).max(512)
@@ -323,7 +415,13 @@ pub fn load() -> LauncherConfig {
     let path = config_path();
     if let Ok(text) = std::fs::read_to_string(&path) {
         match serde_json::from_str::<LauncherConfig>(&text) {
-            Ok(cfg) => return cfg,
+            Ok(mut cfg) => {
+                if cfg.normalize_game_roots() {
+                    // 将旧版 MinecraftRoot 迁移为目录列表；只写配置，不触碰游戏文件。
+                    save(&cfg);
+                }
+                return cfg;
+            }
             Err(e) => eprintln!("[config] 解析失败 {path:?}: {e}，回退到默认配置"),
         }
     }
@@ -442,5 +540,43 @@ pub fn append_service_log(source: &str, level: &str, message: &str) {
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = f.write_all(line.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LauncherConfig;
+
+    #[test]
+    fn old_single_root_config_migrates_to_root_list() {
+        let mut cfg: LauncherConfig = serde_json::from_str(
+            r#"{
+                "MinecraftRoot": "/games/.minecraft",
+                "SelectedGameVersion": "1.20.1"
+            }"#,
+        )
+        .expect("旧配置应可解析");
+        assert!(cfg.minecraft_roots.is_empty());
+        assert!(cfg.normalize_game_roots());
+        assert_eq!(cfg.minecraft_roots, vec!["/games/.minecraft"]);
+        assert_eq!(cfg.minecraft_root, "/games/.minecraft");
+    }
+
+    #[test]
+    fn game_root_list_deduplicates_and_keeps_active_root() {
+        let mut cfg = LauncherConfig::default();
+        cfg.minecraft_root = "/games/active".to_owned();
+        cfg.minecraft_roots = vec![
+            "/games/other".to_owned(),
+            "/games/other".to_owned(),
+            " ".to_owned(),
+        ];
+        cfg.normalize_game_roots();
+        assert_eq!(cfg.minecraft_roots, vec!["/games/other", "/games/active"]);
+        assert!(cfg.has_game_root("/games/active"));
+        assert!(cfg.add_game_root("/games/new"));
+        assert!(!cfg.add_game_root("/games/new"));
+        assert!(cfg.remove_game_root("/games/new"));
+        assert!(!cfg.remove_game_root("/games/active"));
     }
 }
