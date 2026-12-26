@@ -335,6 +335,8 @@ SMCL_WINDOW_SIZE=960x640            # 覆盖初始窗口尺寸（窄窗口验收
   换令牌」，故意投喂假 code 时 Azure 返回的 `AADSTS7000012` 被解析成中文提示并显示在弹窗里；
   取消后后台线程立即退出、不再弹错误提示。已用真实 Microsoft 账户在真机完成完整正版登录并通过账户审核白名单。
 
+- HMCL 外部实例模组搜索（v1.0.1）：读取 HMCL 合并版本 JSON 的 `patches`，正确区分 Minecraft 基础版本与 Fabric/Forge/NeoForge 加载器；切换根目录/目标实例时自动重新搜索，并丢弃过期后台结果。
+
 - 实例重命名（v1.0.0）：`1.20.1-forge-47.1.84` → `ForgeTest` 真实点击验证：输入框可正常输入、
   确认后目录/JSON 文件名/`id`/`SelectedGameVersion` 同步更新，`inheritsFrom` 与 Forge 库保留，刷新版本列表后名称生效；
   随后在界面上将其改回原名，恢复测试环境。
