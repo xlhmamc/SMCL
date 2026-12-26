@@ -606,7 +606,8 @@ fn save_instance(app: &mut App) {
 
 fn mod_manager(app: &mut App, ui: &mut Ui) {
     let mods_dir = app.cfg.mods_dir(&app.inst.name);
-    widgets::panel(ui, |ui| {
+    let panel_h = ui.available_height().max(340.0);
+    widgets::panel_fill(ui, panel_h, |ui| {
         widgets::panel_header(
             ui,
             &format!("已安装模组（{}）", app.inst.mods.len()),
@@ -714,9 +715,13 @@ fn mod_manager(app: &mut App, ui: &mut Ui) {
             return;
         }
 
+        // 列表占满面板剩余空间；模组很多时在这块区域内部滚动，
+        // 模组较少时也不会把白色面板缩成一小块。
+        let list_h = ui.available_height().max(180.0);
         ScrollArea::vertical()
             .id_salt("mod_manager_list")
-            .max_height(420.0)
+            .max_height(list_h)
+            .min_scrolled_height(list_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -728,7 +733,7 @@ fn mod_manager(app: &mut App, ui: &mut Ui) {
                         + widgets::line_height(ui, F_CAPTION)
                         + 3.0;
                     let row_h = (block_h + 18.0).max(62.0);
-                    let (_, _) = widgets::list_row(ui, row_h, enabled, |ui| {
+                    let (_, _) = widgets::list_row_styled(ui, row_h, false, enabled, |ui| {
                         // 图标
                         let (icon_rect, _) =
                             ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());

@@ -791,6 +791,18 @@ pub fn column<R>(ui: &mut Ui, rect: Rect, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 /// 平直白色内容面板（重复内容、表单、列表都走这个）。
 pub fn panel(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Response {
+    panel_inner(ui, None, add)
+}
+
+/// 撑满当前页面剩余高度的白色内容面板。
+///
+/// 列表页不要把内容面板限制在固定像素高度，否则大窗口下会在面板下方留下大片
+/// 背景空白。最小高度只约束面板，不会裁剪超出内容；列表自身仍应使用 ScrollArea。
+pub fn panel_fill(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui)) -> Response {
+    panel_inner(ui, Some(height.max(0.0)), add)
+}
+
+fn panel_inner(ui: &mut Ui, min_height: Option<f32>, add: impl FnOnce(&mut Ui)) -> Response {
     let w = ui.available_width();
     let frame = egui::Frame::new()
         .fill(PAPER)
@@ -799,10 +811,14 @@ pub fn panel(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Response {
         .inner_margin(Vec2::new(14.0, 12.0));
     frame
         .show(ui, |ui| {
-            // 内容至少占满面板宽度，避免富文本较短的面板缩成窄条
+            // 内容至少占满面板宽度，避免富文本较短的面板缩成窄条。
             let inner_w = (w - 28.0).max(80.0);
             ui.set_min_width(inner_w);
             ui.set_max_width(inner_w);
+            if let Some(height) = min_height {
+                // Frame 的上下内边距合计 24px。
+                ui.set_min_height((height - 24.0).max(0.0));
+            }
             add(ui);
         })
         .response

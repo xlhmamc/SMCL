@@ -28,8 +28,8 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
     });
     ui.add_space(12.0);
 
-    widgets::panel(ui, |ui| {
-        ui.set_min_height(240.0);
+    let panel_h = ui.available_height().max(300.0);
+    widgets::panel_fill(ui, panel_h, |ui| {
         ui.horizontal(|ui| {
             if widgets::button(ui, Btn::new("+ 离线账户", BtnKind::Primary).h(40.0).w(132.0)) {
                 let mut index = 1;
@@ -109,9 +109,11 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
             return;
         }
 
+        let list_h = ui.available_height().max(180.0);
         ScrollArea::vertical()
             .id_salt("accounts")
-            .max_height(430.0)
+            .max_height(list_h)
+            .min_scrolled_height(list_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
