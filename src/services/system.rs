@@ -1,6 +1,7 @@
 //! 系统相关：桌面集成、平台信息、实例目录命名与重命名。
 
-use std::path::{Path, PathBuf};
+use serde_json::Value;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// 用系统默认程序打开 URL。
@@ -394,21 +395,44 @@ pub fn list_version_dirs(versions_root: &Path) -> Vec<String> {
     out
 }
 
-/// 从实例版本 JSON 的 libraries 判定加载器：fabric / forge / neoforge / quilt / vanilla。
-///
-/// 注意 Forge 1.20.1+ 的安装器不再写入 `net.minecraftforge:forge:`，
-/// 只留 `net.minecraftforge:*` 与 `net.neoforged.fancymodloader:*`，因此按组分两轮判定。
-pub fn loader_of_instance(minecraft_root: &str, name: &str) -> &'static str {
-    let path = PathBuf::from(minecraft_root)
+fn instance_json(root: &str, name: &str) -> Option<Value> {
+    let path = Path::new(root)
         .join("versions")
         .join(name)
         .join(format!("{name}.json"));
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return "vanilla";
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return "vanilla";
-    };
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+fn nonempty(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+// HMCL 合并后的 JSON 将 Minecraft 与加载器分别记录在 patches 中。
+// 不能把 game 以外的补丁版本（例如 Fabric 0.20.1）当成游戏版本。
+fn loader_patch(v: &Value) -> Option<(&'static str, &'static str, &Value)> {
+    v.get("patches")?.as_array()?.iter().find_map(|patch| {
+        let (key, label) = match patch.get("id")?.as_str()? {
+            "fabric" | "fabric-loader" => ("fabric", "Fabric"),
+            "quilt" | "quilt-loader" => ("quilt", "Quilt"),
+            "forge" => ("forge", "Forge"),
+            "neoforge" => ("neoforge", "NeoForge"),
+            _ => return None,
+        };
+        Some((key, label, patch))
+    })
+}
+
+pub fn loader_of_instance(minecraft_root: &str, name: &str) -> &'static str {
+    instance_json(minecraft_root, name)
+        .as_ref()
+        .map(loader_from_json)
+        .unwrap_or("vanilla")
+}
+
+fn loader_from_json(v: &Value) -> &'static str {
+    if let Some((key, _, _)) = loader_patch(v) {
+        return key;
+    }
     let Some(libs) = v.get("libraries").and_then(|l| l.as_array()) else {
         return "vanilla";
     };
@@ -448,12 +472,12 @@ pub fn loader_of_instance(minecraft_root: &str, name: &str) -> &'static str {
 
 /// 读取实例的加载器与版本，例如 ("NeoForge", "21.1.80") / ("Fabric", "0.16.9")。
 pub fn loader_version_of_instance(minecraft_root: &str, name: &str) -> Option<(String, String)> {
-    let path = PathBuf::from(minecraft_root)
-        .join("versions")
-        .join(name)
-        .join(format!("{name}.json"));
-    let text = std::fs::read_to_string(path).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let v = instance_json(minecraft_root, name)?;
+    if let Some((_, label, patch)) = loader_patch(&v) {
+        if let Some(version) = nonempty(&patch["version"]) {
+            return Some((label.to_owned(), version.to_owned()));
+        }
+    }
     let libs = v.get("libraries")?.as_array()?;
     let from_name = || -> Option<(String, String)> {
         // 例如 1.20.1-forge-47.1.84 / 1.21.1-neoforge-21.1.80
@@ -504,11 +528,118 @@ pub fn read_inherits_from(json_path: &Path) -> Option<String> {
         .map(|s| s.to_owned())
 }
 
-/// 从实例 JSON 推断基础版本（用于 Java 版本范围与 Modrinth 查询）。
+/// 游戏版本不一定是实例名或 jar 名。保留 read_inherits_from 的原始语义，
+/// 以免把独立的 HMCL 实例误算成依赖原版目录的子版本。
+fn base_from_json<'a>(v: &'a Value, instance: &'a str) -> &'a str {
+    if let Some(patches) = v["patches"].as_array() {
+        for patch in patches {
+            if matches!(patch["id"].as_str(), Some("game" | "minecraft")) {
+                if let Some(mc) = nonempty(&patch["version"]) {
+                    return mc;
+                }
+            }
+        }
+    }
+    if let Some(mc) = nonempty(&v["inheritsFrom"]).or_else(|| nonempty(&v["clientVersion"])) {
+        return mc;
+    }
+    // 其他启动器生成的扁平版本文件可能没有 patches。
+    if let Some(args) = v["arguments"]["game"].as_array() {
+        for pair in args.windows(2) {
+            if pair[0] == "--fml.mcVersion" {
+                if let Some(mc) = nonempty(&pair[1]) {
+                    return mc;
+                }
+            }
+        }
+    }
+    if let Some(libs) = v["libraries"].as_array() {
+        for lib in libs {
+            if let Some(mc) = nonempty(&lib["name"])
+                .and_then(|name| name.strip_prefix("net.fabricmc:intermediary:"))
+                .and_then(|rest| rest.split(':').next())
+                .filter(|mc| !mc.is_empty())
+            {
+                return mc;
+            }
+        }
+    }
+    // 只剥离明确的加载器后缀，不能把 1.21-pre1 等合法版本截断。
+    if let Some((mc, suffix)) = instance.rsplit_once('-') {
+        if ["fabric", "forge", "neoforge", "quilt"]
+            .iter()
+            .any(|loader| suffix.eq_ignore_ascii_case(loader))
+            && mc.contains('.')
+            && mc.split('.').all(|part| part.parse::<u32>().is_ok())
+        {
+            return mc;
+        }
+    }
+    instance
+}
+
+/// 搜索时从同一份实例元数据解析 Modrinth 的版本与加载器筛选条件。
+pub fn resource_target(root: &str, instance: &str) -> (String, &'static str) {
+    let v = instance_json(root, instance).unwrap_or_default();
+    (base_from_json(&v, instance).to_owned(), loader_from_json(&v))
+}
+
 pub fn base_version_of(minecraft_root: &str, instance: &str) -> Option<String> {
-    let path = PathBuf::from(minecraft_root)
-        .join("versions")
-        .join(instance)
-        .join(format!("{instance}.json"));
-    read_inherits_from(&path).or_else(|| Some(instance.to_owned()))
+    let v = instance_json(minecraft_root, instance).unwrap_or_default();
+    Some(base_from_json(&v, instance).to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn hmcl_game_patch_is_not_the_instance_or_loader_version() {
+        let v = json!({
+            "id": "1.20.1-Fabric", "jar": "1.20.1-Fabric", "assets": "5",
+            "patches": [
+                {"id": "fabric", "version": "0.20.1"},
+                {"id": "game", "version": "1.20.1"}
+            ]
+        });
+        assert_eq!(base_from_json(&v, "1.20.1-Fabric"), "1.20.1");
+        assert_eq!(base_from_json(&v, "我的整合包"), "1.20.1");
+        assert_eq!(loader_from_json(&v), "fabric");
+    }
+
+    #[test]
+    fn explicit_neoforge_patch_beats_forge_group_fallback() {
+        let v = json!({
+            "patches": [
+                {"id": "game", "version": "1.21.1"},
+                {"id": "neoforge", "version": "21.1.246"}
+            ],
+            "libraries": [{"name": "net.neoforged.fancymodloader:loader:4.0.43"}]
+        });
+        assert_eq!(base_from_json(&v, "1.21.1-NeoForge"), "1.21.1");
+        assert_eq!(loader_from_json(&v), "neoforge");
+    }
+
+    #[test]
+    fn inherited_and_flat_profiles_resolve_without_game_patch() {
+        let mut v = json!({
+            "inheritsFrom": "1.20.1",
+            "libraries": [
+                {"name": "net.fabricmc:intermediary:1.20.1"},
+                {"name": "net.fabricmc:fabric-loader:0.16.9"}
+            ]
+        });
+        assert_eq!(loader_from_json(&v), "fabric");
+        assert_eq!(base_from_json(&v, "Pack"), "1.20.1");
+        v["inheritsFrom"] = Value::Null;
+        assert_eq!(base_from_json(&v, "Pack"), "1.20.1");
+        let forge = json!({"arguments":{"game":["--fml.mcVersion", "1.19.2"]}});
+        assert_eq!(base_from_json(&forge, "Pack"), "1.19.2");
+        let alias = json!({"inheritsFrom":"1.18.2"});
+        assert_eq!(base_from_json(&alias, "1.20.1-Fabric"), "1.18.2");
+        assert_eq!(loader_from_json(&alias), "vanilla");
+        assert_eq!(base_from_json(&Value::Null, "1.21-pre1"), "1.21-pre1");
+        assert_eq!(base_from_json(&Value::Null, "1.20.1-Fabric"), "1.20.1");
+    }
 }

@@ -29,11 +29,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                 _ => DlTab::Java,
             };
             if next != app.dl_tab {
-                // 切换页签时重置列表与自动加载标记
-                app.browser.auto_started = false;
-                app.browser.hits.clear();
-                app.browser.status.clear();
-                app.browser.page = 1;
+                app.browser.invalidate_search();
                 app.dl_tab = next;
             }
             match app.dl_tab {
@@ -42,12 +38,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
                         app.load_manifest();
                     }
                 }
-                DlTab::Mods | DlTab::Modpack => {
-                    if !app.browser.auto_started {
-                        app.browser.auto_started = true;
-                        search_mods(app, true);
-                    }
-                }
+                DlTab::Mods | DlTab::Modpack => {}
                 DlTab::Java => {
                     if app.java_list.is_empty() {
                         app.refresh_java();
@@ -70,20 +61,8 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
 
     match app.dl_tab {
         DlTab::Minecraft => minecraft(app, ui),
-        DlTab::Mods => {
-            if !app.browser.auto_started && app.selected_version.is_some() {
-                app.browser.auto_started = true;
-                search_mods(app, true);
-            }
-            resource_browser(app, ui)
-        }
-        DlTab::Modpack => {
-            if !app.browser.auto_started {
-                app.browser.auto_started = true;
-                search_mods(app, true);
-            }
-            modpack_browser(app, ui)
-        }
+        DlTab::Mods => resource_browser(app, ui),
+        DlTab::Modpack => modpack_browser(app, ui),
         DlTab::Java => java_tab(app, ui),
     }
 }
@@ -669,9 +648,7 @@ fn resource_browser(app: &mut App, ui: &mut Ui) {
         ];
         if widgets::choice_cards(ui, "res_kind", &cards, &mut kind) {
             app.browser.kind = kind;
-            app.browser.hits.clear();
-            app.browser.page = 1;
-            search_mods_page(app, 1);
+            app.browser.invalidate_search();
         }
 
         ui.add_space(8.0);
@@ -689,14 +666,14 @@ fn resource_browser(app: &mut App, ui: &mut Ui) {
                 app.browser.query = query;
             }
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                search_mods(app, true);
+                search_mods_page(app, 1);
             }
             if widgets::button(ui, Btn::new("搜索", BtnKind::Primary).h(36.0).w(78.0)) {
-                search_mods(app, true);
+                search_mods_page(app, 1);
             }
             if widgets::button(ui, Btn::new("推荐", BtnKind::Secondary).h(36.0).w(78.0)) {
                 app.browser.query.clear();
-                search_mods(app, true);
+                search_mods_page(app, 1);
             }
         });
     });
@@ -744,14 +721,14 @@ fn modpack_browser(app: &mut App, ui: &mut Ui) {
                 app.browser.query = query;
             }
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                search_mods(app, true);
+                search_mods_page(app, 1);
             }
             if widgets::button(ui, Btn::new("搜索", BtnKind::Primary).h(36.0).w(78.0)) {
-                search_mods(app, true);
+                search_mods_page(app, 1);
             }
             if widgets::button(ui, Btn::new("推荐", BtnKind::Secondary).h(36.0).w(78.0)) {
                 app.browser.query.clear();
-                search_mods(app, true);
+                search_mods_page(app, 1);
             }
         });
     });
@@ -761,6 +738,10 @@ fn modpack_browser(app: &mut App, ui: &mut Ui) {
 
 /// 结果面板：排序、分页、列表与空状态。
 fn results_panel(app: &mut App, ui: &mut Ui) {
+    // 在实例选择框和类型卡片之后统一触发；目录扫描结束前不发无目标请求。
+    if !app.browser.auto_started {
+        search_mods_page(app, 1);
+    }
     let noun = match app.dl_tab {
         DlTab::Modpack => "整合包",
         _ => match app.browser.kind {
@@ -770,13 +751,13 @@ fn results_panel(app: &mut App, ui: &mut Ui) {
         },
     };
     widgets::panel(ui, |ui| {
-        let pages = app.browser.pages;
-        let page = app.browser.page;
         let mut sort = app.browser.sort;
         if widgets::segmented(ui, "res_sort", &["下载量", "最近更新"], &mut sort, 170.0) {
             app.browser.sort = sort;
             search_mods_page(app, 1);
         }
+        let pages = app.browser.pages;
+        let page = app.browser.page;
         ui.add_space(6.0);
         widgets::panel_header(ui, &format!("Modrinth · {noun}"), |ui| {
             let next_ok = page < pages && !app.browser.loading;
@@ -849,7 +830,7 @@ fn results_panel(app: &mut App, ui: &mut Ui) {
                         )
                     })
                     .collect();
-                if hits.is_empty() && !app.browser.loading {
+                if hits.is_empty() && app.browser.total == Some(0) {
                     ui.add_space(18.0);
                     let (r, _) = ui.allocate_exact_size(Vec2::new(320.0, 22.0), Sense::hover());
                     crate::paint::motif_quartet(ui.painter(), r);
@@ -960,29 +941,20 @@ fn human_count(n: i64) -> String {
     }
 }
 
-
-pub fn search_mods(app: &mut App, reset: bool) {
-    if reset {
-        app.browser.page = 1;
-    }
-    search_mods_page(app, app.browser.page);
-}
-
 fn search_mods_page(app: &mut App, page: i32) {
-    if app.browser.loading {
-        return;
-    }
     // 整合包页签不依赖当前实例；其余类型需要实例来限定游戏版本与加载器
     let is_modpack = app.dl_tab == DlTab::Modpack;
     let instance = app.selected_version.clone().unwrap_or_default();
     if !is_modpack && instance.is_empty() {
+        app.browser.invalidate_search();
+        app.browser.auto_started = true;
         app.browser.status = "请先选择一个游戏实例".to_owned();
         return;
     }
-    let loader = if instance.is_empty() {
-        "vanilla"
+    let (mc, loader) = if is_modpack {
+        (String::new(), "vanilla")
     } else {
-        system::loader_of_instance(&app.cfg.minecraft_root, &instance)
+        system::resource_target(&app.cfg.minecraft_root, &instance)
     };
     let project_type = if is_modpack {
         "modpack"
@@ -994,28 +966,20 @@ fn search_mods_page(app: &mut App, page: i32) {
         }
     };
     if !is_modpack && loader == "vanilla" && project_type == "mod" {
-        app.browser.status = "当前实例是原版，无法加载模组".to_owned();
-        app.browser.hits.clear();
+        app.browser.invalidate_search();
+        app.browser.auto_started = true;
+        app.browser.status = "未识别到模组加载器，请选择已安装加载器的实例".to_owned();
         return;
     }
-    let mc = if is_modpack {
-        // 整合包不按游戏版本过滤，交由详情页展示各自支持的版本
-        String::new()
-    } else {
-        system::base_version_of(&app.cfg.minecraft_root, &instance)
-            .unwrap_or_else(|| instance.clone())
-    };
     let query = app.browser.query.clone();
     let sort = app.browser.sort;
     let offset = (page - 1) * 20;
-    app.browser.loading = true;
-    app.browser.page = page;
-    app.browser.status = format!("正在获取第 {page} 页...");
+    let id = app.browser.begin_search(page);
     let tx = app.tx.clone();
     std::thread::spawn(move || {
         let result = modrinth::search_typed(&query, &mc, loader, offset, 20, sort, project_type)
             .map(|p| (p.hits, p.total));
-        crate::app::emit(&tx, Event::Search(result));
+        crate::app::emit(&tx, Event::Search(id, result));
     });
 }
 

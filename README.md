@@ -123,6 +123,7 @@ cargo build --release
 | 外置登录皮肤进游戏 | ⚠️ | 未注入 authlib-injector，外置账户的皮肤靠上面的本地皮肤通道带入游戏（原版实例不写文件、静默跳过） |
 | 版本扫描（含隐藏继承原版） | ✅ | 识别 `inheritsFrom`，默认隐藏被加载器依赖的原版目录 |
 | 多游戏根目录 | ✅ | 设置页可添加、切换、重新扫描多个 `.minecraft` 目录；移除只从 SMCL 列表中移除，不删除磁盘文件 |
+| HMCL 实例资源搜索 | ✅ | 从合并版本 JSON 的 `patches` 读取 Minecraft 版本与加载器，不把 `1.20.1-Fabric` 等实例名当作版本号。切换根目录或目标实例时保留关键词，自动从第一页重新搜索。 |
 | Java 自动发现 | ✅ | PATH、JAVA_HOME/JDK_HOME、各启动器 runtime、常见 JDK 目录；显示版本与路径 |
 | 原版安装 | ✅ | 版本 JSON → 客户端 Jar → 依赖库 → natives 分类包 → 资源索引与 objects，全部 SHA1 校验 |
 | Fabric 安装 | ✅ | profile JSON 改写 id、按 Maven 路径下载依赖库 |

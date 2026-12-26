@@ -191,9 +191,12 @@ pub struct Browser {
     pub installed: std::collections::HashSet<String>,
     /// 首次进入模组页时自动拉一次推荐列表
     pub auto_started: bool,
+    // 切换筛选条件即作废之前的异步结果，不能让旧请求覆盖当前实例。
+    search_id: u64,
     pub query: String,
     pub hits: Vec<BrowseHit>,
-    pub total: i64,
+    /// None 表示尚未收到有效响应，区别于成功返回 0 项。
+    pub total: Option<i64>,
     pub page: i32,
     pub pages: i32,
     pub loading: bool,
@@ -207,14 +210,48 @@ impl Default for Browser {
             sort: 0,
             installed: std::collections::HashSet::new(),
             auto_started: false,
+            search_id: 0,
             query: String::new(),
             hits: Vec::new(),
-            total: 0,
+            total: None,
             page: 1,
             pages: 1,
             loading: false,
             status: String::new(),
         }
+    }
+}
+
+impl Browser {
+    /// 保留关键词、类型和排序，不保留上一个目标的列表和分页。
+    pub fn invalidate_search(&mut self) {
+        self.search_id = self.search_id.wrapping_add(1);
+        self.auto_started = false;
+        self.loading = false;
+        self.hits.clear();
+        self.total = None;
+        self.page = 1;
+        self.pages = 1;
+        self.status.clear();
+    }
+
+    pub fn begin_search(&mut self, page: i32) -> u64 {
+        let pages = if page == 1 { 1 } else { self.pages.max(page) };
+        self.invalidate_search();
+        self.pages = pages;
+        self.auto_started = true;
+        self.loading = true;
+        self.page = page;
+        self.status = format!("正在获取第 {page} 页...");
+        self.search_id
+    }
+
+    fn finish_search(&mut self, id: u64) -> bool {
+        if !self.loading || id != self.search_id {
+            return false;
+        }
+        self.loading = false;
+        true
     }
 }
 
@@ -287,17 +324,17 @@ pub fn emit(tx: &Sender<Event>, event: Event) {
 
 pub enum Event {
     Log(LogLine),
-    Versions(Vec<String>),
-    Java(Vec<java::JavaInfo>),
+    Versions(String, Vec<String>),
+    Java(String, Vec<java::JavaInfo>),
     Manifest(Result<Vec<ManifestItem>, String>),
     LoaderVersions(Vec<crate::services::download::LoaderVersion>),
     Progress(usize, usize, String),
     Install(Option<String>, Result<String, String>),
-    Search(Result<(Vec<modrinth::SearchHit>, i64), String>),
+    Search(u64, Result<(Vec<modrinth::SearchHit>, i64), String>),
     ModGroups(String, Vec<modrinth::VersionGroup>),
     ModInstalled(Result<String, String>),
     Icon(String, Vec<u8>),
-    Mods(Vec<ModRow>, CompatReport, std::collections::HashSet<String>),
+    Mods(PathBuf, Vec<ModRow>, CompatReport, std::collections::HashSet<String>),
     GameExit(i32),
     Toast(String),
     Launched(std::sync::Arc<std::sync::Mutex<std::process::Child>>, u32),
@@ -618,11 +655,9 @@ impl App {
         }
 
         self.cfg.minecraft_root = root.clone();
-        self.cfg.selected_game_version = None;
-        self.selected_version = None;
+        self.select_version(None);
         self.versions.clear();
         self.inst = InstanceState::default();
-        self.mark_dirty();
         self.log(format!("游戏根目录已切换为 {root}"));
         self.toast("正在扫描新的游戏根目录...");
         self.refresh_versions();
@@ -683,7 +718,7 @@ impl App {
                 }
                 out.push(v);
             }
-            crate::app::emit(&tx, Event::Versions(out));
+            crate::app::emit(&tx, Event::Versions(root, out));
         });
     }
 
@@ -692,7 +727,7 @@ impl App {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let list = java::scan_all(&root);
-            crate::app::emit(&tx, Event::Java(list));
+            crate::app::emit(&tx, Event::Java(root, list));
         });
     }
 
@@ -762,7 +797,7 @@ impl App {
                 });
             }
             let compat = mods::check_compat(&versions_dir, &name, &mods_dir);
-            crate::app::emit(&tx, Event::Mods(rows, compat, installed));
+            crate::app::emit(&tx, Event::Mods(versions_dir, rows, compat, installed));
 
             // 图标（走本地缓存，缺失才下载）
             let icon_root = PathBuf::from(&root);
@@ -868,9 +903,7 @@ impl App {
             return;
         }
         let mods_dir = self.cfg.mods_dir(&name);
-        let mc = crate::services::system::base_version_of(&self.cfg.minecraft_root, &name)
-            .unwrap_or_else(|| name.clone());
-        let loader = crate::services::system::loader_of_instance(&self.cfg.minecraft_root, &name);
+        let (mc, loader) = system::resource_target(&self.cfg.minecraft_root, &name);
         let tx = self.tx.clone();
         self.inst.updates_busy = true;
         self.log("正在检查模组更新（Modrinth 版本比对）...");
@@ -1116,9 +1149,7 @@ impl App {
             Ok(()) => {
                 self.toast(format!("已复制为 {target}"));
                 self.log(format!("实例 {name} 已复制为 {target}"));
-                self.cfg.selected_game_version = Some(target.clone());
-                self.selected_version = Some(target);
-                self.mark_dirty();
+                self.select_version(Some(target));
                 self.refresh_versions();
             }
             Err(e) => {
@@ -1313,6 +1344,13 @@ impl App {
     }
 
     pub fn select_version(&mut self, name: Option<String>) {
+        // 已安装标记和旧行里的文件路径都属于上一个目标。
+        self.browser.installed.clear();
+        self.inst.mods.clear();
+        self.inst.compat = CompatReport::default();
+        if self.dl_tab != DlTab::Modpack {
+            self.browser.invalidate_search();
+        }
         self.selected_version = name.clone();
         self.cfg.selected_game_version = name.clone();
         self.cfg_dirty = true;
@@ -1619,7 +1657,10 @@ impl App {
                     self.logs.push(line);
                     self.scroll_logs_to_bottom = true;
                 }
-                Event::Versions(list) => {
+                Event::Versions(root, list) => {
+                    if root != self.cfg.minecraft_root {
+                        continue;
+                    }
                     self.versions = list;
                     let keep = self
                         .selected_version
@@ -1631,7 +1672,10 @@ impl App {
                     }
                     self.log(format!("版本列表刷新完成，共 {} 个实例", self.versions.len()));
                 }
-                Event::Java(list) => {
+                Event::Java(root, list) => {
+                    if root != self.cfg.minecraft_root {
+                        continue;
+                    }
                     self.log(format!("检测到 {} 个 Java 运行时", list.len()));
                     for j in &list {
                         self.log(format!(" - JDK ({}): {}", j.version, j.path));
@@ -1691,9 +1735,7 @@ impl App {
                             self.toast(msg);
                             self.docker.progress = 100.0;
                             if let Some(name) = installed {
-                                self.cfg.selected_game_version = Some(name.clone());
-                                self.selected_version = Some(name);
-                                self.mark_dirty();
+                                self.select_version(Some(name));
                             }
                             self.refresh_versions();
                         }
@@ -1705,11 +1747,13 @@ impl App {
                         }
                     }
                 }
-                Event::Search(result) => {
-                    self.browser.loading = false;
+                Event::Search(id, result) => {
+                    if !self.browser.finish_search(id) {
+                        continue;
+                    }
                     match result {
                         Ok((hits, total)) => {
-                            self.browser.total = total;
+                            self.browser.total = Some(total);
                             self.browser.pages = ((total as f32) / 20.0).ceil().max(1.0) as i32;
                             self.browser.hits = hits
                                 .into_iter()
@@ -1731,8 +1775,8 @@ impl App {
                                 },
                             };
                             self.browser.status = format!(
-                                "共 {} 个{noun}，第 {}/{} 页",
-                                self.browser.total, self.browser.page, self.browser.pages
+                                "共 {total} 个{noun}，第 {}/{} 页",
+                                self.browser.page, self.browser.pages
                             );
                             // 逐个拉取图标
                             let hits: Vec<(String, String)> = self
@@ -1860,7 +1904,13 @@ impl App {
                         self.log("正版令牌已自动续期");
                     }
                 }
-                Event::Mods(rows, compat, installed) => {
+                Event::Mods(versions_dir, rows, compat, installed) => {
+                    let current = PathBuf::from(&self.cfg.minecraft_root)
+                        .join("versions")
+                        .join(&self.inst.name);
+                    if versions_dir != current {
+                        continue;
+                    }
                     self.inst.mods = rows;
                     self.inst.compat = compat;
                     self.browser.installed = installed;
@@ -2042,12 +2092,9 @@ impl App {
                         Ok((instance, msg)) => {
                             self.toast(msg.clone());
                             self.log(msg);
-                            self.cfg.selected_game_version = Some(instance.clone());
-                            self.selected_version = Some(instance);
-                            self.mark_dirty();
+                            self.select_version(Some(instance));
                             self.refresh_versions();
                             self.page = Page::Instance;
-                            self.ensure_instance_loaded();
                         }
                         Err(e) => {
                             self.log_error(format!("整合包导入失败：{e}"));
@@ -2079,7 +2126,7 @@ impl App {
                         Ok(name) => {
                             self.toast(format!("实例 {name} 已删除"));
                             self.log(format!("实例已删除：{name}"));
-                            self.selected_version = None;
+                            self.select_version(None);
                             self.inst.name.clear();
                             self.inst.mods.clear();
                             self.inst.worlds.clear();
@@ -2494,11 +2541,6 @@ impl App {
                             if page == Page::Instance {
                                 self.ensure_instance_loaded();
                             }
-                            if page == Page::Download && self.dl_tab == DlTab::Mods {
-                                if self.browser.hits.is_empty() {
-                                    crate::pages::download::search_mods(self, true);
-                                }
-                            }
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2770,5 +2812,28 @@ fn digit_key(n: usize) -> egui::Key {
         2 => egui::Key::Num2,
         3 => egui::Key::Num3,
         _ => egui::Key::Num4,
+    }
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::Browser;
+
+    #[test]
+    fn changing_instance_discards_previous_search_even_if_it_finishes_late() {
+        let mut browser = Browser::default();
+        browser.query = "sodium".to_owned();
+        browser.sort = 1;
+        let previous = browser.begin_search(3);
+        browser.invalidate_search();
+        assert!(!browser.loading && !browser.auto_started);
+        assert_eq!((browser.page, browser.pages, browser.total), (1, 1, None));
+        assert_eq!(browser.query, "sodium");
+        assert_eq!(browser.sort, 1);
+        let current = browser.begin_search(1);
+        assert!(!browser.finish_search(previous));
+        assert!(browser.loading);
+        assert!(browser.finish_search(current));
+        assert!(!browser.loading);
     }
 }

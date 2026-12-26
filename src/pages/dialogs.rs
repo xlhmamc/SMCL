@@ -382,15 +382,7 @@ fn rename_instance(app: &mut App, ctx: &egui::Context, old: String) {
                 app.log(format!("实例已重命名：{old} → {new_name}"));
                 app.toast("实例重命名完成");
                 app.refresh_versions();
-                let loaded = crate::services::config::load_instance_config(
-                    &app.cfg.minecraft_root,
-                    &new_name,
-                );
-                app.inst.name = new_name.clone();
-                app.inst.cfg = loaded;
-                app.cfg.selected_game_version = Some(new_name.clone());
-                app.selected_version = Some(new_name);
-                app.mark_dirty();
+                app.select_version(Some(new_name));
             }
             Err(e) => {
                 app.toast(format!("重命名失败：{e}"));
