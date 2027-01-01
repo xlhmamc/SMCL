@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::services::download::{self, Downloader, LogFn, ProgressFn};
 use crate::services::log::LogLevel;
-use crate::services::{http, loader, modrinth, system, version};
+use crate::services::{http, loader, modrinth, progress, system, version};
 
 #[derive(Clone, Debug)]
 pub struct PackFile {
@@ -215,9 +215,15 @@ pub fn import(
     cancel: Arc<AtomicBool>,
     java: &str,
     custom_name: Option<&str>,
-    progress: ProgressFn,
+    progress_cb: ProgressFn,
     log: LogFn,
 ) -> Result<ImportOutcome, String> {
+    let (stage_start, stage_end) = progress::current_range();
+    let span = (stage_end - stage_start).max(0.0);
+    let r = |a: f32, b: f32| -> (f32, f32) {
+        (stage_start + span * a, stage_start + span * b)
+    };
+    progress::stage(r(0.0, 0.03).0, r(0.0, 0.03).1, "读取整合包清单");
     let index = read_index(zip_path)?;
     (log)(
         &format!(
@@ -230,15 +236,14 @@ pub fn import(
         ),
         LogLevel::Info,
     );
-    if index.quilt_loader.is_some() {
-        return Err("暂不支持 Quilt 加载器整合包，请使用 Fabric/Forge/NeoForge 版本".to_owned());
-    }
 
     let versions_root = minecraft_root.join("versions");
     std::fs::create_dir_all(&versions_root).map_err(|e| format!("创建 versions 失败: {e}"))?;
 
     let loader_kind = if index.fabric_loader.is_some() {
         system::LoaderKind::Fabric
+    } else if index.quilt_loader.is_some() {
+        system::LoaderKind::Quilt
     } else if index.neoforge.is_some() {
         system::LoaderKind::NeoForge
     } else if index.forge.is_some() {
@@ -271,7 +276,7 @@ pub fn import(
         source,
         threads,
         cancel,
-        progress.clone(),
+        progress_cb.clone(),
         log.clone(),
     );
 
@@ -280,7 +285,12 @@ pub fn import(
         .join(&index.minecraft)
         .join(format!("{}.json", index.minecraft));
     if !base_json.is_file() {
-        (progress)(0, 3, &format!("正在安装基础版本 {}...", index.minecraft));
+        progress::stage(
+            r(0.03, 0.30).0,
+            r(0.03, 0.30).1,
+            &format!("安装基础版本 {}...", index.minecraft),
+        );
+        (progress_cb)(0, 3, &format!("正在安装基础版本 {}...", index.minecraft));
         let manifest = download::fetch_manifest(source)?;
         let entry = manifest
             .iter()
@@ -291,10 +301,28 @@ pub fn import(
 
     // 2) 加载器
     if let Some(fabric) = &index.fabric_loader {
-        (progress)(1, 3, &format!("正在安装 Fabric {fabric}..."));
+        progress::stage(
+            r(0.30, 0.45).0,
+            r(0.30, 0.45).1,
+            &format!("安装 Fabric {fabric}..."),
+        );
+        (progress_cb)(1, 3, &format!("正在安装 Fabric {fabric}..."));
         loader::install_fabric(minecraft_root, &index.minecraft, fabric, &instance, &dl)?;
+    } else if let Some(quilt) = &index.quilt_loader {
+        progress::stage(
+            r(0.30, 0.45).0,
+            r(0.30, 0.45).1,
+            &format!("安装 Quilt {quilt}..."),
+        );
+        (progress_cb)(1, 3, &format!("正在安装 Quilt {quilt}..."));
+        loader::install_quilt(minecraft_root, &index.minecraft, quilt, &instance, &dl)?;
     } else if let Some(forge) = &index.forge {
-        (progress)(1, 3, &format!("正在安装 Forge {forge}..."));
+        progress::stage(
+            r(0.30, 0.45).0,
+            r(0.30, 0.45).1,
+            &format!("安装 Forge {forge}..."),
+        );
+        (progress_cb)(1, 3, &format!("正在安装 Forge {forge}..."));
         let res = loader::install_forge(
             minecraft_root,
             &index.minecraft,
@@ -312,7 +340,12 @@ pub fn import(
             ));
         }
     } else if let Some(neo) = &index.neoforge {
-        (progress)(1, 3, &format!("正在安装 NeoForge {neo}..."));
+        progress::stage(
+            r(0.30, 0.45).0,
+            r(0.30, 0.45).1,
+            &format!("安装 NeoForge {neo}..."),
+        );
+        (progress_cb)(1, 3, &format!("正在安装 NeoForge {neo}..."));
         let res = loader::install_neoforge(
             minecraft_root,
             &index.minecraft,
@@ -331,6 +364,7 @@ pub fn import(
     } else {
         // 原版整合包：创建别名实例
         if instance != index.minecraft {
+            progress::stage(r(0.30, 0.45).0, r(0.30, 0.45).1, "创建原版实例");
             system::create_vanilla_alias(&versions_root, &index.minecraft, &instance)?;
         }
     }
@@ -357,9 +391,11 @@ pub fn import(
             url: f.url.clone(),
             path: game_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
             sha1: f.sha1.clone(),
+            size: f.size,
         });
     }
     let file_count = items.len();
+    progress::stage_counts(r(0.45, 0.95).0, r(0.45, 0.95).1, "下载整合包文件", file_count);
     let failures = dl.fetch_all(items);
     if !failures.is_empty() {
         (log)(
@@ -369,7 +405,9 @@ pub fn import(
     }
 
     // 4) overrides
-    let overrides = extract_overrides(zip_path, &game_dir, &progress, &log)?;
+    progress::stage_counts(r(0.95, 1.0).0, r(0.95, 1.0).1, "解压覆盖文件", 1);
+    let overrides = extract_overrides(zip_path, &game_dir, &progress_cb, &log)?;
+    progress::count_set(1, 1, "覆盖文件已写入");
 
     (log)(
         &format!("整合包导入完成：{instance}（{file_count} 个文件，{overrides} 个覆盖文件）"),
@@ -426,6 +464,10 @@ pub fn export(
                 ("net.fabricmc", "fabric-loader") => {
                     deps.insert("fabric-loader".into(), Value::String(ver.into()));
                     loader_name = format!("Fabric {ver}");
+                }
+                ("org.quiltmc", "quilt-loader") => {
+                    deps.insert("quilt-loader".into(), Value::String(ver.into()));
+                    loader_name = format!("Quilt {ver}");
                 }
                 ("net.minecraftforge", "forge") => {
                     // Forge 依赖里版本形如 1.20.1-47.2.0

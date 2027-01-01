@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::services::progress;
+
 pub static USER_AGENT: &str = "SMCL/0.2 (Minecraft Launcher; +https://github.com/xlhmamc/SMCL)";
 
 /// 代理地址（空 = 不使用）。设置变更时重建连接池。
@@ -247,6 +249,41 @@ fn range_total(value: &str) -> Option<u64> {
     total.trim().parse::<u64>().ok()
 }
 
+/// 流式读取响应体并上报字节进度；出错时回退本次已上报的字节。
+/// 返回 `(数据, 本次上报字节数)`。
+fn read_body_progress(
+    reader: impl std::io::Read,
+    limit: u64,
+) -> Result<(Vec<u8>, u64), String> {
+    use std::io::Read;
+    let mut reader = reader.take(limit);
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut reported = 0u64;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                progress::bytes_add(n as u64);
+                reported += n as u64;
+            }
+            Err(e) => {
+                progress::bytes_sub(reported);
+                return Err(e.to_string());
+            }
+        }
+    }
+    Ok((out, reported))
+}
+
+fn header_content_length(resp: &ureq::http::Response<ureq::Body>) -> Option<u64> {
+    resp.headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
 /// 单连接下载（最多 3 次重试，带空内容与长度检查）。
 fn get_bytes_retry(url: &str) -> Result<Vec<u8>, String> {
     let (agent, _) = agent_pair();
@@ -258,14 +295,25 @@ fn get_bytes_retry(url: &str) -> Result<Vec<u8>, String> {
                 if !(200..300).contains(&status) {
                     last = format!("{url}: HTTP {status}");
                 } else {
-                    match resp
-                        .into_body()
-                        .with_config()
-                        .limit(MAX_DOWNLOAD_BYTES + 1)
-                        .read_to_vec()
-                    {
-                        Ok(data) if !data.is_empty() => return Ok(data),
-                        Ok(_) => last = format!("{url}: 内容为空"),
+                    if let Some(len) = header_content_length(&resp) {
+                        progress::bytes_set_total(len);
+                    }
+                    match read_body_progress(
+                        resp.into_body().into_reader(),
+                        MAX_DOWNLOAD_BYTES + 1,
+                    ) {
+                        Ok((data, reported)) if !data.is_empty() => {
+                            if data.len() as u64 > MAX_DOWNLOAD_BYTES {
+                                progress::bytes_sub(reported);
+                                last = format!("{url}: 文件过大");
+                            } else {
+                                return Ok(data);
+                            }
+                        }
+                        Ok((_, reported)) => {
+                            progress::bytes_sub(reported);
+                            last = format!("{url}: 内容为空");
+                        }
                         Err(e) => last = format!("{url}: {e}"),
                     }
                 }
@@ -320,14 +368,10 @@ fn range_chunk(url: &str, start: u64, end: u64) -> Result<Vec<u8>, String> {
             Ok(resp) => {
                 let status = resp.status().as_u16();
                 if status == 206 {
-                    match resp
-                        .into_body()
-                        .with_config()
-                        .limit(want as u64 + 1024)
-                        .read_to_vec()
-                    {
-                        Ok(data) if data.len() == want => return Ok(data),
-                        Ok(data) => {
+                    match read_body_progress(resp.into_body().into_reader(), want as u64 + 1) {
+                        Ok((data, _)) if data.len() == want => return Ok(data),
+                        Ok((data, reported)) => {
+                            progress::bytes_sub(reported);
                             last = format!(
                                 "{url}: 分片 {start}-{end} 长度不符（期望 {want}，实际 {}）",
                                 data.len()
@@ -359,8 +403,10 @@ fn download_parallel(url: &str, size: u64) -> Result<Vec<u8>, String> {
         }
         None => return Err(format!("{url}: 服务器不支持 Range 分片")),
     };
+    progress::bytes_set_total(total);
     let chunks = range_chunks().min(((total / MIN_CHUNK_SIZE).max(1)) as usize);
     if chunks <= 1 {
+        progress::bytes_reset();
         return get_bytes_retry(url);
     }
     let chunk_size = total.div_ceil(chunks as u64);
@@ -396,13 +442,17 @@ fn download_parallel(url: &str, size: u64) -> Result<Vec<u8>, String> {
 /// `expected_size` 为 0 表示未知大小；`sha1` 非空时校验整文件 SHA1。
 pub fn get_bytes_multi(urls: &[String], expected_size: i64, sha1: &str) -> Result<Vec<u8>, String> {
     let mut last = String::from("无可用下载源");
+    // 若当前有活动任务，则把当前阶段切到字节模式（保留阶段区间）
+    progress::use_bytes(expected_size.max(0) as u64);
     for url in urls {
+        progress::bytes_reset();
         let result = (|| -> Result<Vec<u8>, String> {
             let data = if expected_size > 0 && (expected_size as u64) >= PARALLEL_MIN_SIZE {
                 match download_parallel(url, expected_size as u64) {
                     Ok(data) => data,
                     Err(e) => {
-                        // 分片链路失败时退回单连接再试一次
+                        // 分片链路失败时退回单连接再试一次（重置本阶段已上报字节）
+                        progress::bytes_reset();
                         get_bytes_retry(url).map_err(|e2| format!("{e} / 单连接: {e2}"))?
                     }
                 }
@@ -549,6 +599,9 @@ pub fn download_to_file(url: &str, path: &std::path::Path) -> Result<u64, String
     use std::io::{Read, Write};
     let (agent, _) = agent_pair();
     let resp = agent.get(url).call().map_err(|e| format!("{url}: {e}"))?;
+    if let Some(len) = header_content_length(&resp) {
+        progress::bytes_set_total(len);
+    }
     let mut body = resp.into_body().into_reader();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败 {dir:?}: {e}"))?;
@@ -559,17 +612,32 @@ pub fn download_to_file(url: &str, path: &std::path::Path) -> Result<u64, String
     let mut total = 0u64;
     let mut throttle = Throttle::new();
     loop {
-        let n = body.read(&mut buf).map_err(|e| format!("读取响应失败: {e}"))?;
+        let n = match body.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                progress::bytes_sub(total);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("读取响应失败: {e}"));
+            }
+        };
         if n == 0 {
             break;
         }
-        file.write_all(&buf[..n])
-            .map_err(|e| format!("写入失败 {tmp:?}: {e}"))?;
+        if let Err(e) = file.write_all(&buf[..n]) {
+            progress::bytes_sub(total);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("写入失败 {tmp:?}: {e}"));
+        }
         total += n as u64;
+        progress::bytes_add(n as u64);
         throttle.account(n);
     }
     drop(file);
-    std::fs::rename(&tmp, path).map_err(|e| format!("重命名失败 {tmp:?}: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        progress::bytes_sub(total);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("重命名失败 {tmp:?}: {e}"));
+    }
     Ok(total)
 }
 

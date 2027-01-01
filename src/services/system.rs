@@ -120,6 +120,7 @@ pub fn format_timestamp() -> String {
 pub enum LoaderKind {
     Vanilla,
     Fabric,
+    Quilt,
     Forge,
     NeoForge,
 }
@@ -227,6 +228,7 @@ fn can_overwrite(dir: &Path, name: &str, base_version: &str, kind: LoaderKind) -
     }
     match kind {
         LoaderKind::Fabric => fabric,
+        LoaderKind::Quilt => quilt,
         LoaderKind::Forge => forge,
         LoaderKind::NeoForge => neoforge,
         LoaderKind::Vanilla => !fabric && !forge && !neoforge && !quilt,

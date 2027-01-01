@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::services::download::{Downloader, LogFn, ProgressFn};
 use crate::services::http;
+use crate::services::progress;
 use crate::services::version;
 
 #[derive(Clone, Debug)]
@@ -366,8 +367,11 @@ pub fn repair(
             url: m.url.clone(),
             path: m.path.clone(),
             sha1: m.sha1.clone(),
+            size: 0,
         })
         .collect();
+    let (stage_start, stage_end) = progress::current_range();
+    progress::stage_counts(stage_start, stage_end, "下载缺失文件", items.len());
     let mut failures = dl.fetch_all(items);
     for m in report.missing.iter().filter(|m| m.url.is_empty()) {
         failures.push(format!("{} 缺少下载地址，需重新安装该版本", m.label));

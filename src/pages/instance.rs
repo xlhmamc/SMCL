@@ -673,6 +673,9 @@ fn mod_manager(app: &mut App, ui: &mut Ui) {
                     ui.available_width() - 22.0,
                 );
             });
+            if app.busy {
+                app.progress_bar(ui);
+            }
         }
 
         if !app.inst.status.is_empty() {

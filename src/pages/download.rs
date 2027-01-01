@@ -59,6 +59,19 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
     });
     ui.add_space(10.0);
 
+    // 资源/整合包页签的安装任务在页面顶部显示带标签的进度条
+    if matches!(app.dl_tab, DlTab::Mods | DlTab::Modpack)
+        && (app.docker.installing || app.busy)
+    {
+        widgets::progress_labelled_ex(
+            ui,
+            app.docker.progress,
+            &app.docker.status,
+            app.docker.progress_indeterminate,
+        );
+        ui.add_space(10.0);
+    }
+
     match app.dl_tab {
         DlTab::Minecraft => minecraft(app, ui),
         DlTab::Mods => resource_browser(app, ui),
@@ -214,6 +227,7 @@ fn install_config(app: &mut App, ui: &mut Ui) {
             ("Fabric", "轻量、更新快的现代加载器"),
             ("Forge", "传统大型模组生态（1.20.1 及以下主选）"),
             ("NeoForge", "Forge 分支，1.20.2+ 新模组主流"),
+            ("Quilt", "Fabric 兼容的新一代加载器"),
         ];
         for (i, (name, desc)) in loaders.iter().enumerate() {
             let selected = app.docker.loader == i;
@@ -297,7 +311,7 @@ fn install_config(app: &mut App, ui: &mut Ui) {
         );
         widgets::hint_wrapped(
             ui,
-            "名称不能与基础版本相同；Fabric/Forge 实例会以此名称创建独立目录。",
+            "名称不能与基础版本相同；Fabric/Quilt/Forge 实例会以此名称创建独立目录。",
         );
 
         ui.add_space(12.0);
@@ -324,7 +338,12 @@ fn install_config(app: &mut App, ui: &mut Ui) {
         }
         if app.docker.installing || app.busy {
             ui.add_space(6.0);
-            widgets::progress_labelled(ui, app.docker.progress, &app.docker.status);
+            widgets::progress_labelled_ex(
+                ui,
+                app.docker.progress,
+                &app.docker.status,
+                app.docker.progress_indeterminate,
+            );
         } else if !app.docker.status.is_empty() {
             widgets::error_text(
                 ui,
@@ -368,6 +387,18 @@ fn fetch_loader_versions(app: &mut App, loader_index: usize, mc: &str) {
                 }),
             ),
             3 => ("NeoForge", download::fetch_neoforge_loader_versions(&mc)),
+            4 => (
+                "Quilt",
+                download::fetch_quilt_loader_versions(&mc).map(|list| {
+                    list.into_iter()
+                        .map(|v| download::LoaderVersion {
+                            version: v,
+                            build: 0,
+                            installer: None,
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            ),
             _ => ("Forge", download::fetch_forge_loader_versions(&mc)),
         };
         match result {
@@ -459,6 +490,11 @@ fn start_install(app: &mut App) {
     };
 
     std::thread::spawn(move || {
+        let _task = crate::services::progress::begin(&format!("安装 Minecraft {mc_id}"));
+        let has_loader = loader_index > 0;
+        let vanilla_end = if has_loader { 0.55_f32 } else { 0.98_f32 };
+        let loader_start = 0.55_f32;
+        let loader_end = 0.98_f32;
         let root = std::path::PathBuf::from(&cfg.minecraft_root);
         let versions_root = root.join("versions");
         let dl = Downloader::new(
@@ -474,6 +510,7 @@ fn start_install(app: &mut App) {
                 1 => system::LoaderKind::Fabric,
                 2 => system::LoaderKind::Forge,
                 3 => system::LoaderKind::NeoForge,
+                4 => system::LoaderKind::Quilt,
                 _ => system::LoaderKind::Vanilla,
             };
             let default_name = match loader_index {
@@ -482,6 +519,10 @@ fn start_install(app: &mut App) {
                     loader_version.clone().unwrap_or_default()
                 ),
                 3 => format!("neoforge-{}", loader_version.clone().unwrap_or_default()),
+                4 => format!(
+                    "quilt-loader-{}-{mc_id}",
+                    loader_version.clone().unwrap_or_default()
+                ),
                 _ => mc_id.clone(),
             };
             // 名称预校验（Forge 的最终名称由安装器决定）
@@ -493,15 +534,19 @@ fn start_install(app: &mut App) {
                 loader_kind,
             )?;
 
+            crate::services::progress::stage(0.0, vanilla_end, "安装基础版本");
             download::install_version(&root, &mc_id, &entry.url, &dl)?;
 
             match loader_index {
                 1 => {
                     let lv = loader_version.clone().unwrap_or_default();
                     installed_name = Some(resolved.clone());
+                    let fabric_end = if fabric_api { 0.88 } else { loader_end };
+                    crate::services::progress::stage(loader_start, fabric_end, "安装 Fabric");
                     loader::install_fabric(&root, &mc_id, &lv, &resolved, &dl)?;
                     let mut note = String::new();
                     if fabric_api {
+                        crate::services::progress::stage(0.88, loader_end, "安装 Fabric API");
                         let mods_dir = if cfg.isolated() {
                             versions_root.join(&resolved).join("mods")
                         } else {
@@ -520,6 +565,7 @@ fn start_install(app: &mut App) {
                 }
                 2 => {
                     let lv = loader_version.clone().unwrap_or_default();
+                    crate::services::progress::stage(loader_start, loader_end, "安装 Forge");
                     let res = loader::install_forge(
                         &root,
                         &mc_id,
@@ -546,6 +592,7 @@ fn start_install(app: &mut App) {
                 }
                 3 => {
                     let lv = loader_version.clone().unwrap_or_default();
+                    crate::services::progress::stage(loader_start, loader_end, "安装 NeoForge");
                     let res = loader::install_neoforge_with_hint(
                         &root,
                         &mc_id,
@@ -570,8 +617,16 @@ fn start_install(app: &mut App) {
                         ))
                     }
                 }
+                4 => {
+                    let lv = loader_version.clone().unwrap_or_default();
+                    installed_name = Some(resolved.clone());
+                    crate::services::progress::stage(loader_start, loader_end, "安装 Quilt");
+                    loader::install_quilt(&root, &mc_id, &lv, &resolved, &dl)?;
+                    Ok(format!("实例 {resolved} 安装完成（Quilt {lv}）"))
+                }
                 _ => {
                     installed_name = Some(resolved.clone());
+                    crate::services::progress::stage(0.98, 1.0, "创建实例");
                     if resolved != mc_id {
                         system::create_vanilla_alias(&versions_root, &mc_id, &resolved)?;
                         Ok(format!("实例 {resolved} 安装完成（复用原版文件）"))
@@ -1083,6 +1138,7 @@ pub fn install_selected_mod(app: &mut App) {
     };
 
     std::thread::spawn(move || {
+        let _task = crate::services::progress::begin(&format!("安装 {}", version.name));
         let cancel = Arc::new(AtomicBool::new(false));
         let dl = Downloader::new(
             cfg.download_source_index,
@@ -1094,12 +1150,18 @@ pub fn install_selected_mod(app: &mut App) {
         let result = (|| -> Result<String, String> {
             if is_modpack {
                 // 整合包：先下载 .mrpack，再交给导入流程
+                crate::services::progress::stage(
+                    0.0,
+                    0.10,
+                    &format!("下载整合包 {}", version.file_name),
+                );
                 (dl.progress)(0, 1, &format!("下载整合包 {}", version.file_name));
                 let data = crate::services::mods::download_version_file(&version)?;
                 let dir = crate::services::config::base_dir().join("modpacks");
                 std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
                 let path = dir.join(&version.file_name);
                 std::fs::write(&path, &data).map_err(|e| format!("写入整合包失败: {e}"))?;
+                crate::services::progress::stage(0.10, 1.0, "导入整合包...");
                 let cfg = crate::services::config::load();
                 let root = std::path::PathBuf::from(&cfg.minecraft_root);
                 let java = cfg
@@ -1145,6 +1207,7 @@ pub fn install_selected_mod(app: &mut App) {
             let _ = std::fs::create_dir_all(&mods_dir);
             if !is_mod {
                 // 资源包 / 光影：单文件直接落盘，不解析依赖
+                crate::services::progress::stage(0.0, 1.0, &format!("下载 {}", version.file_name));
                 (dl.progress)(0, 1, &format!("下载 {}", version.file_name));
                 let data = crate::services::mods::download_version_file(&version)?;
                 let path = mods_dir.join(&version.file_name);
@@ -1152,6 +1215,7 @@ pub fn install_selected_mod(app: &mut App) {
                 (dl.progress)(1, 1, &format!("已保存 {}", version.file_name));
                 return Ok(format!("{}（{}）已安装", version.name, version.version_number));
             }
+            crate::services::progress::stage(0.0, 1.0, "解析依赖并下载...");
             // 本地已安装项目，避免重复下载前置
             let mut hashes = Vec::new();
             for entry in mods::list(&mods_dir) {
@@ -1248,7 +1312,17 @@ fn java_tab(app: &mut App, ui: &mut Ui) {
         });
         if app.java_dl_busy {
             ui.add_space(6.0);
-            widgets::progress_labelled(ui, app.docker.progress, "正在下载 Java 运行时...");
+            let label = if app.docker.status.is_empty() {
+                "正在下载 Java 运行时..."
+            } else {
+                app.docker.status.as_str()
+            };
+            widgets::progress_labelled_ex(
+                ui,
+                app.docker.progress,
+                label,
+                app.docker.progress_indeterminate,
+            );
         }
     });
     ui.add_space(10.0);

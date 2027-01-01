@@ -682,7 +682,11 @@ fn mod_detail(app: &mut App, ctx: &egui::Context) {
     let selected_id = detail.selected.as_ref().map(|v| v.id.clone());
     let loading = detail.loading;
     let installing = detail.installing;
-    let status = detail.status.clone();
+    let status = if installing && !app.docker.status.is_empty() {
+        app.docker.status.clone()
+    } else {
+        detail.status.clone()
+    };
 
     let (modal_result, _) = widgets::modal(
         ctx,
@@ -725,6 +729,21 @@ fn mod_detail(app: &mut App, ctx: &egui::Context) {
                 });
             });
             ui.add_space(10.0);
+
+            if installing {
+                let label = if app.docker.status.is_empty() {
+                    status.as_str()
+                } else {
+                    app.docker.status.as_str()
+                };
+                widgets::progress_labelled_ex(
+                    ui,
+                    app.docker.progress,
+                    label,
+                    app.docker.progress_indeterminate,
+                );
+                ui.add_space(8.0);
+            }
 
             if loading {
                 widgets::galley(
@@ -796,13 +815,9 @@ fn mod_detail(app: &mut App, ctx: &egui::Context) {
                         ui.add_space(4.0);
                     }
                 });
-            if !status.is_empty() {
+            if !status.is_empty() && !installing {
                 ui.add_space(6.0);
                 widgets::galley(ui, &status, F_CAPTION, MUTED, false, ui.available_width());
-            }
-            if installing {
-                ui.add_space(4.0);
-                widgets::progress(ui, app.docker.progress, 6.0);
             }
         },
         |ui| {
@@ -896,6 +911,20 @@ fn import_pack(
                 ui,
                 "支持 Modrinth 格式（.mrpack）：会先安装对应 Minecraft 版本与加载器，再下载清单文件并展开 overrides。",
             );
+            if busy {
+                ui.add_space(8.0);
+                let label = if app.docker.status.is_empty() {
+                    "正在导入整合包...".to_owned()
+                } else {
+                    app.docker.status.clone()
+                };
+                widgets::progress_labelled_ex(
+                    ui,
+                    app.docker.progress,
+                    &label,
+                    app.docker.progress_indeterminate,
+                );
+            }
             ui.add_space(8.0);
             {
                 let mut guard = draft.borrow_mut();
@@ -934,7 +963,7 @@ fn import_pack(
             ui.add_space(6.0);
             ScrollArea::vertical()
                 .id_salt("import_pack_list")
-                .max_height(240.0)
+                .max_height(if busy { 120.0 } else { 240.0 })
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -963,19 +992,6 @@ fn import_pack(
                     }
                 });
             widgets::error_text(ui, &error);
-            if busy {
-                ui.horizontal(|ui| {
-                    widgets::spinner(ui, 14.0, MUTED);
-                    widgets::galley(
-                        ui,
-                        "正在导入...（详情见控制台）",
-                        F_CAPTION,
-                        MUTED,
-                        false,
-                        ui.available_width() - 22.0,
-                    );
-                });
-            }
         },
         |ui| {
             if widgets::button(

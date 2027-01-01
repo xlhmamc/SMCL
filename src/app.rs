@@ -156,6 +156,7 @@ pub struct Docker {
     pub fabric_api: bool,
     pub installing: bool,
     pub progress: f32,
+    pub progress_indeterminate: bool,
     pub status: String,
     pub status_error: bool,
 }
@@ -175,6 +176,7 @@ impl Default for Docker {
             fabric_api: true,
             installing: false,
             progress: 0.0,
+            progress_indeterminate: false,
             status: String::new(),
             status_error: false,
             only_installed_filter: 0,
@@ -604,6 +606,19 @@ impl App {
                         None,
                     );
                 }
+                "dialog-import" => {
+                    app.page = Page::Download;
+                    app.dl_tab = DlTab::Modpack;
+                    app.dialog = Dialog::ImportPack {
+                        dir: crate::services::config::base_dir()
+                            .join("modpacks")
+                            .display()
+                            .to_string(),
+                        path: String::new(),
+                        error: String::new(),
+                        busy: false,
+                    };
+                }
                 "dialog-confirm" => {
                     app.page = Page::Accounts;
                     app.dialog = Dialog::Confirm {
@@ -893,6 +908,8 @@ impl App {
         self.inst.integrity_busy = true;
         self.busy = true;
         std::thread::spawn(move || {
+            let _task = crate::services::progress::begin("修复实例缺失文件");
+            crate::services::progress::stage(0.0, 1.0, "准备修复...");
             let failures = crate::services::integrity::repair(
                 &report,
                 source,
@@ -942,6 +959,8 @@ impl App {
             update.file_name, update.current_version, update.latest_version
         ));
         std::thread::spawn(move || {
+            let _task = crate::services::progress::begin(&format!("更新模组 {}", update.file_name));
+            crate::services::progress::stage(0.0, 1.0, "准备下载...");
             let result = crate::services::updates::apply(&update, &mods_dir)
                 .map(|p| format!("已更新：{}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
             crate::app::emit(&tx, Event::ModUpdated(result));
@@ -960,9 +979,16 @@ impl App {
         self.busy = true;
         self.log(format!("开始批量更新 {} 个模组...", list.len()));
         std::thread::spawn(move || {
+            let _task = crate::services::progress::begin(&format!("批量更新 {} 个模组", list.len()));
+            let total = list.len().max(1);
             let mut ok = 0usize;
             let mut failures = Vec::new();
-            for update in &list {
+            for (i, update) in list.iter().enumerate() {
+                crate::services::progress::stage(
+                    i as f32 / total as f32,
+                    (i + 1) as f32 / total as f32,
+                    &format!("更新 {}", update.file_name),
+                );
                 match crate::services::updates::apply(update, &mods_dir) {
                     Ok(_) => ok += 1,
                     Err(e) => failures.push(format!("{}: {e}", update.file_name)),
@@ -1027,6 +1053,8 @@ impl App {
             })
         };
         std::thread::spawn(move || {
+            let _task = crate::services::progress::begin(&format!("安装 Java {feature}"));
+            crate::services::progress::stage(0.0, 0.05, "查询 Adoptium 构建...");
             let result = (|| -> Result<(String, String), String> {
                 let release = crate::services::java_dl::query_latest(feature)?;
                 let exe = crate::services::java_dl::install(
@@ -1080,6 +1108,13 @@ impl App {
             })
         };
         std::thread::spawn(move || {
+            let _task = crate::services::progress::begin(&format!(
+                "导入整合包 {}",
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string())
+            ));
+            crate::services::progress::stage(0.0, 1.0, "准备导入整合包...");
             let root = PathBuf::from(&cfg.minecraft_root);
             let result = crate::services::modpack::import(
                 &path,
@@ -1765,6 +1800,7 @@ impl App {
                 }
                 Event::Progress(done, total, text) => {
                     self.busy = true;
+                    crate::services::progress::event(done, total, &text);
                     let pct = if total == 0 {
                         0.0
                     } else {
@@ -2492,6 +2528,40 @@ impl App {
                     [rect.left_bottom(), rect.right_bottom()],
                     Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x2d, 0x4c, 0x72, 0x14)),
                 );
+                // 全局任务进度：顶栏底边的细进度线，任意页面都可见
+                if self.busy || self.docker.installing {
+                    let track = Rect::from_min_max(
+                        Pos2::new(rect.left(), rect.bottom() - 3.0),
+                        Pos2::new(rect.right(), rect.bottom()),
+                    );
+                    let p = ui.painter();
+                    p.rect_filled(track, egui::CornerRadius::ZERO, Color32::from_rgb(0xcf, 0xe2, 0xee));
+                    if self.docker.progress_indeterminate {
+                        let t = ui.input(|i| i.time) as f32;
+                        let seg = (track.width() * 0.18).max(80.0);
+                        let travel = track.width() + seg;
+                        let x = ((t * 0.55) % 1.0) * travel - seg;
+                        let left = (track.left() + x).max(track.left());
+                        let right = (track.left() + x + seg).min(track.right());
+                        if right > left {
+                            p.rect_filled(
+                                Rect::from_min_max(Pos2::new(left, track.top()), Pos2::new(right, track.bottom())),
+                                egui::CornerRadius::ZERO,
+                                CYAN,
+                            );
+                        }
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+                    } else {
+                        let w = track.width() * (self.docker.progress / 100.0).clamp(0.0, 1.0);
+                        if w > 0.5 {
+                            p.rect_filled(
+                                Rect::from_min_size(track.left_top(), Vec2::new(w, track.height())),
+                                egui::CornerRadius::ZERO,
+                                CYAN,
+                            );
+                        }
+                    }
+                }
                 ui.horizontal(|ui| {
                     // 品牌标志（全程序唯一）
                     if let Some(logo) = &self.logo {
@@ -2809,6 +2879,22 @@ impl eframe::App for App {
         }
 
         self.drain_events(ctx);
+        // 全局任务进度优先：任何后台下载/安装都会在这里刷新状态条
+        if let Some(snap) = crate::services::progress::snapshot() {
+            self.busy = true;
+            self.docker.progress = (snap.fraction * 100.0).clamp(0.0, 100.0);
+            self.docker.progress_indeterminate = snap.indeterminate;
+            self.docker.status = if snap.detail.is_empty() {
+                snap.title.clone()
+            } else if snap.title.is_empty() {
+                snap.detail.clone()
+            } else {
+                format!("{} · {}", snap.title, snap.detail)
+            };
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else {
+            self.docker.progress_indeterminate = false;
+        }
         self.handle_drops(ctx);
         self.collect_clicks(ctx);
         self.top_bar(ui);
@@ -2847,7 +2933,12 @@ impl App {
     pub fn progress_bar(&mut self, ui: &mut egui::Ui) {
         if self.docker.installing || self.busy {
             ui.add_space(6.0);
-            widgets::progress(ui, self.docker.progress, 6.0);
+            widgets::progress_ex(
+                ui,
+                self.docker.progress,
+                6.0,
+                self.docker.progress_indeterminate,
+            );
             ui.add_space(4.0);
             let color = if self.docker.status_error {
                 DANGER_TEXT

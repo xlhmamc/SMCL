@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 use crate::services::config;
 use crate::services::http;
 use crate::services::log::LogLevel;
+use crate::services::progress;
 
 pub type ProgressFn = Arc<dyn Fn(usize, usize, &str) + Send + Sync>;
 pub type LogFn = Arc<dyn Fn(&str, LogLevel) + Send + Sync>;
@@ -137,6 +138,12 @@ pub fn install(
     let root = runtime_root();
     std::fs::create_dir_all(&root).map_err(|e| format!("创建 runtime 目录失败: {e}"))?;
     let archive = root.join(&release.file_name);
+    progress::stage_bytes(
+        0.05,
+        0.55,
+        "下载 Java 运行时",
+        release.size.max(0) as u64,
+    );
     (progress)(0, 3, "正在下载 Java 运行时...");
     http::download_to_file(&release.url, &archive)?;
 
@@ -164,6 +171,7 @@ pub fn install(
         }
     }
 
+    progress::stage(0.55, 0.85, "解压 Java 运行时");
     (progress)(1, 3, "正在解压 Java 运行时...");
     let target = root.join(format!(
         "temurin-{}-{}-{}",
@@ -178,6 +186,7 @@ pub fn install(
     extract_archive(&archive, &target)?;
     let _ = std::fs::remove_file(&archive);
 
+    progress::stage(0.85, 1.0, "定位 java 可执行文件");
     (progress)(2, 3, "正在定位 java 可执行文件...");
     let exe = find_java_exe(&target).ok_or_else(|| "解压完成但未找到 java 可执行文件".to_owned())?;
     #[cfg(unix)]

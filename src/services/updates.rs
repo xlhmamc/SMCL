@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::services::{http, mods, modrinth};
+use crate::services::{http, mods, modrinth, progress};
 
 #[derive(Clone, Debug)]
 pub struct ModUpdate {
@@ -117,7 +117,17 @@ pub fn apply(update: &ModUpdate, mods_dir: &Path) -> Result<PathBuf, String> {
     if !update.mirror_url.is_empty() && !urls.iter().any(|u| u == &update.mirror_url) {
         urls.push(update.mirror_url.clone());
     }
+    let (stage_start, stage_end) = progress::current_range();
+    let span = (stage_end - stage_start).max(0.0);
+    let dl_end = stage_start + span * 0.9;
+    progress::stage_bytes(
+        stage_start,
+        dl_end,
+        &format!("下载 {}", update.new_file_name),
+        update.size.max(0) as u64,
+    );
     let data = http::get_bytes_multi(&urls, update.size, &update.sha1)?;
+    progress::stage(dl_end, stage_end, "写入新版本");
 
     let target_name = if update.disabled {
         format!("{safe_name}.disabled")

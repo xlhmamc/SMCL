@@ -130,7 +130,7 @@ cargo build --release
 | Fabric API 自动安装 | ✅ | 读取 jar 内 `fabric.mod.json`（含 `META-INF/jars/*.jar` 嵌套子模块）判断 `fabricloader` 约束，从新到旧挑兼容版本 |
 | Forge 安装 | ✅ | 下载安装器（BMCLAPI/official 互备、PK 魔数校验）→ 补 `launcher_profiles.json` → 静默 `--installClient` → 检测/重命名实例 → 安装后校验 |
 | **NeoForge 安装** | ✅ | 下载页新增 NeoForge 加载器：版本列表来自 BMCLAPI `neoforge/list/{mc}`，失败回退官方 maven metadata（1.20.1 走 `net.neoforged:forge` 分组）；安装器会先 `--help` 校验是否支持静默客户端安装，再执行安装、检测目录并校验 |
-| Quilt 安装 | ⛔ | 版本解析层可读取 Quilt 实例（整合包导入会明确提示不支持） |
+| **Quilt 安装** | ✅ | 下载页新增 Quilt 加载器：版本列表来自 `meta.quiltmc.org/v3`（按核心版本 + 预发布规则排序），拉取 profile JSON 安装 `quilt-loader` / `hashed` / `intermediary` 等依赖库；BMCLAPI 源下优先走 `/maven` 镜像；整合包导入/导出与实例检测全链路支持 Quilt |
 | 实例重命名 / 原版别名实例 | ✅ | 目录 + JSON + 内部 id 同步改名；别名实例复用原版文件，不复制 Jar |
 | 模组管理（启用/禁用/删除/图标） | ✅ | 通过 `.jar` ↔ `.jar.disabled` 切换；图标按 SHA1 从 Modrinth 反查并缓存 |
 | Modrinth 搜索 / 分页 / 版本分组 / 依赖递归安装 | ✅ | 已装项目通过 `version_files` 批量识别，避免重复下载前置 |
@@ -145,7 +145,8 @@ cargo build --release
 | **导出启动脚本** | ✅ | 用当前参数生成 `.sh`（755）或 `.bat`，便于脚本化启动 |
 | **资源下载（模组/资源包/光影）** | ✅ | 「下载 → 资源」页用三张选择卡切换类型：模组装到 mods/ 并自动补前置，资源包装到 resourcepacks/，光影装到 shaderpacks/（提示需 Iris/OptiFine）；检索按 project_type + 游戏版本 + 加载器过滤 |
 | **整合包浏览与安装** | ✅ | 独立「整合包」页签：按 project_type:modpack 检索（不按版本过滤），详情里选版本即可一键下载并导入为新实例；也可直接导入本地 `.mrpack` |
-| **整合包（.mrpack）** | ✅ | 导入：自动装基础版本 + 加载器 → 下载清单文件 → 展开 overrides；导出：Modrinth 可识别的 jar 作为远程引用，其余写入 overrides |
+| **整合包（.mrpack）** | ✅ | 导入：自动装基础版本 + 加载器（Fabric/Quilt/Forge/NeoForge）→ 下载清单文件 → 展开 overrides；导出：Modrinth 可识别的 jar 作为远程引用，其余写入 overrides |
+| **全局下载进度** | ✅ | `services/progress.rs` 统一追踪所有后台任务：HTTP 流式下载按字节上报（含 Range 分片回退/重试回滚）、多文件队列按总字节或文件数推进；顶栏底线、下载页、整合包导入弹窗、模组详情弹窗、实例模组更新与 Java 页均显示百分比/阶段标签，无总长度时显示流动动画 |
 | **Java 运行时下载** | ✅ | Adoptium Temurin：按版本/系统/架构查询 → 下载（SHA256 校验）→ 解压到 runtime/ → 自动设为当前 Java |
 | **资源包 / 光影管理** | ✅ | 实例页「资源包」页签：启用/禁用（`.disabled`）、删除、打开目录 |
 | **实例删除 / 复制** | ✅ | 复制含存档与模组（跳过日志/natives/备份）；删除前二次确认 |
@@ -232,7 +233,7 @@ cargo build --release
 | 功能 | 实现要点 |
 | --- | --- |
 | NeoForge | 版本列表双源（BMCLAPI 列表带安装器直链 → 官方 maven metadata 回退）；1.20.1 的 NeoForge 仍在 `net.neoforged:forge` 分组，安装器 URL 与目录名（`1.20.1-forge-47.x`）都做了兼容；安装前用 `java -jar installer --help` 校验是否支持 `--installClient`，镜像若给出旧构建会自动换源。 |
-| 整合包导入 | `services/modpack.rs`：解析 `modrinth.index.json`，按 `dependencies` 判定原版/Fabric/Forge/NeoForge；基础版本缺失时先安装；逐个文件校验 SHA1；`overrides/` 先写、`client-overrides/` 覆盖；实例名冲突自动加序号，路径穿越条目直接跳过。 |
+| 整合包导入 | `services/modpack.rs`：解析 `modrinth.index.json`，按 `dependencies` 判定原版/Fabric/Quilt/Forge/NeoForge；基础版本缺失时先安装；逐个文件校验 SHA1；`overrides/` 先写、`client-overrides/` 覆盖；实例名冲突自动加序号，路径穿越条目直接跳过。 |
 | 整合包导出 | 遍历实例目录（排除 saves/logs/backups/natives/版本文件），对每个 jar 做 SHA1 → Modrinth `version_files` 命中则写成远程引用（含 sha1/sha512/下载地址/大小），未命中的与配置、资源包一起写入 `overrides/`。 |
 | Java 下载 | `services/java_dl.rs`：Adoptium v3 assets API → 按 OS/架构取 jdk → 下载并做 SHA256 → tar.gz（`tar` crate）或 zip 解压并去掉顶层目录 → 定位 `bin/java`。macOS 兼容 `Contents/Home/bin/java`。 |
 | 资源管理 | `mods::list_resources` 统一处理任意扩展名的启用/禁用；资源包/光影页签复用同一行样式与确认弹窗。 |
@@ -322,6 +323,8 @@ smcl --probe-modrinth-download <project> [mc] [loader] [0|1|2] [prefix]  # 下�
 smcl --probe-manifest [0|1|2]       # 拉取版本清单并统计正式版数量
 smcl --probe-launch <实例名>        # 只构建启动参数并打印（不启动游戏）
 smcl --install <版本> [0|1|2]       # 命令行安装原版（验证下载管线）
+smcl --probe-quilt <mc>             # 列出 Quilt Loader 版本（按新到旧）
+smcl --install-quilt <mc> <ver> [root]  # 命令行安装 Quilt 实例
 smcl --probe-neoforge <mc>          # 列出 NeoForge 版本（含安装器直链）
 smcl --install-neoforge <mc> <ver>  # 命令行安装 NeoForge 实例
 smcl --probe-skin <uuid> [server]   # 拉取外置账户皮肤并校验/写出 PNG

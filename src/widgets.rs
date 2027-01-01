@@ -996,7 +996,8 @@ pub fn badge(ui: &mut Ui, text: &str, fill: Color32, color: Color32) {
 }
 
 /// 带标签的进度条：左侧阶段说明，右侧百分比。
-pub fn progress_labelled(ui: &mut Ui, pct: f32, label: &str) {
+/// 带标签与不确定状态的进度条（不确定时显示流动的青色段）。
+pub fn progress_labelled_ex(ui: &mut Ui, pct: f32, label: &str, indeterminate: bool) {
     let full = ui.available_width();
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
@@ -1014,23 +1015,47 @@ pub fn progress_labelled(ui: &mut Ui, pct: f32, label: &str) {
             },
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            galley(ui, &format!("{pct:.0}%"), F_CAPTION, NAVY, true, 46.0);
+            let text = if indeterminate {
+                "进行中".to_owned()
+            } else {
+                format!("{pct:.0}%")
+            };
+            galley(ui, &text, F_CAPTION, NAVY, true, 46.0);
         });
     });
-    progress(ui, pct, 7.0);
+    progress_ex(ui, pct, 7.0, indeterminate);
 }
 
-/// 进度条（青蓝填充、浅灰轨道）。
-pub fn progress(ui: &mut Ui, pct: f32, height: f32) {
+/// 带不确定状态的进度条：`indeterminate` 时绘制循环移动的青色段。
+pub fn progress_ex(ui: &mut Ui, pct: f32, height: f32, indeterminate: bool) {
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, egui::CornerRadius::same((height * 0.5) as u8), Color32::from_rgb(0xe2, 0xea, 0xf0));
+    let radius = egui::CornerRadius::same((height * 0.5) as u8);
+    if indeterminate {
+        let t = ui.input(|i| i.time) as f32;
+        let seg_w = (rect.width() * 0.26).clamp(36.0, 220.0);
+        let travel = rect.width() + seg_w;
+        let x = ((t * 0.55) % 1.0) * travel - seg_w;
+        let left = (rect.left() + x).max(rect.left());
+        let right = (rect.left() + x + seg_w).min(rect.right());
+        if right > left {
+            p.rect_filled(
+                Rect::from_min_max(Pos2::new(left, rect.top()), Pos2::new(right, rect.bottom())),
+                radius,
+                CYAN,
+            );
+        }
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+        return;
+    }
     let fw = (rect.width() * (pct / 100.0)).clamp(0.0, rect.width());
     if fw > 0.5 {
         p.rect_filled(
             Rect::from_min_size(rect.left_top(), Vec2::new(fw, rect.height())),
-            egui::CornerRadius::same((height * 0.5) as u8),
+            radius,
             CYAN,
         );
     }

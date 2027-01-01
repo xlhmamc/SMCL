@@ -1,4 +1,4 @@
-//! 模组加载器安装：Fabric（纯 JSON 拼装）与 Forge（运行官方安装器）。
+//! 模组加载器安装：Fabric / Quilt（纯 JSON 拼装）与 Forge / NeoForge（运行官方安装器）。
 
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::services::config::append_service_log;
 use crate::services::download::{Downloader, LogFn};
 use crate::services::log::LogLevel;
-use crate::services::{http, system};
+use crate::services::{http, progress, system};
 
 fn maven_rel(name: &str) -> Option<String> {
     let parts: Vec<&str> = name.split(':').collect();
@@ -34,20 +34,71 @@ pub fn install_fabric(
     instance: &str,
     dl: &Downloader,
 ) -> Result<(), String> {
-    let version_dir = minecraft_root.join("versions").join(instance);
-    std::fs::create_dir_all(&version_dir).map_err(|e| format!("创建实例目录失败: {e}"))?;
-
     let url = format!(
         "https://meta.fabricmc.net/v2/versions/loader/{mc_version}/{loader_version}/profile/json"
     );
-    (dl.log)(&format!("获取 Fabric 配置：{url}"), LogLevel::Info);
-    let body = http::get_string(&url)?;
-    let mut value: Value =
-        serde_json::from_str(&body).map_err(|e| format!("Fabric 配置解析失败: {e}"))?;
+    install_profile_loader(minecraft_root, loader_version, instance, dl, "Fabric", &url)
+}
+
+/// 安装 Quilt Loader：与 Fabric 同为 profile JSON 方式（KnotClient + quilt-loader 依赖）。
+pub fn install_quilt(
+    minecraft_root: &Path,
+    mc_version: &str,
+    loader_version: &str,
+    instance: &str,
+    dl: &Downloader,
+) -> Result<(), String> {
+    let url = format!(
+        "https://meta.quiltmc.org/v3/versions/loader/{mc_version}/{loader_version}/profile/json"
+    );
+    install_profile_loader(minecraft_root, loader_version, instance, dl, "Quilt", &url)
+}
+
+/// 将某个 Maven 基础地址的依赖转换为候选下载地址（BMCLAPI 源下优先国内镜像）。
+fn library_candidates(base_url: &str, rel: &str, source: i32) -> Vec<String> {
+    let base = if base_url.ends_with('/') {
+        base_url.to_owned()
+    } else {
+        format!("{base_url}/")
+    };
+    let primary = format!("{base}{rel}");
+    let mut out = Vec::new();
+    let mirrored = base_url.starts_with("https://maven.quiltmc.org/")
+        || base_url.starts_with("https://maven.fabricmc.net/");
+    if source == http::SOURCE_BMCLAPI && mirrored {
+        out.push(format!("https://bmclapi2.bangbang93.com/maven/{rel}"));
+    }
+    out.push(primary);
+    out
+}
+
+/// 通用 profile 加载器安装（Fabric / Quilt）。
+fn install_profile_loader(
+    minecraft_root: &Path,
+    loader_version: &str,
+    instance: &str,
+    dl: &Downloader,
+    label: &str,
+    profile_url: &str,
+) -> Result<(), String> {
+    let version_dir = minecraft_root.join("versions").join(instance);
+    std::fs::create_dir_all(&version_dir).map_err(|e| format!("创建实例目录失败: {e}"))?;
+
+    let (base_start, base_end) = progress::current_range();
+    let span = (base_end - base_start).max(0.0);
+    let fetch_end = base_start + span * 0.05;
+    progress::stage(base_start, fetch_end, &format!("获取 {label} 配置"));
+    (dl.log)(
+        &format!("获取 {label} 配置：{profile_url}"),
+        LogLevel::Info,
+    );
+    let body = http::get_string(profile_url)?;
+    let mut value: Value = serde_json::from_str(&body)
+        .map_err(|e| format!("{label} 配置解析失败: {e}"))?;
     value["id"] = Value::String(instance.to_owned());
     let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
     std::fs::write(version_dir.join(format!("{instance}.json")), &text)
-        .map_err(|e| format!("写入 Fabric 版本 JSON 失败: {e}"))?;
+        .map_err(|e| format!("写入 {label} 版本 JSON 失败: {e}"))?;
 
     let libraries = value
         .get("libraries")
@@ -55,21 +106,19 @@ pub fn install_fabric(
         .cloned()
         .unwrap_or_default();
     let total = libraries.len();
+    progress::stage_counts(fetch_end, base_end, &format!("下载 {label} 依赖库"), total);
     let mut done = 0usize;
 
     for lib in libraries {
         let name = lib.get("name").and_then(|n| n.as_str()).unwrap_or("");
         let base_url = lib.get("url").and_then(|u| u.as_str()).unwrap_or("");
         if name.is_empty() || base_url.is_empty() {
+            done += 1;
             continue;
         }
         let Some(rel) = maven_rel(name) else {
+            done += 1;
             continue;
-        };
-        let base = if base_url.ends_with('/') {
-            base_url.to_owned()
-        } else {
-            format!("{base_url}/")
         };
         let file_name = rel.rsplit('/').next().unwrap_or("lib.jar");
         let dest = minecraft_root
@@ -84,15 +133,30 @@ pub fn install_fabric(
             if dest.exists() {
                 let _ = std::fs::remove_file(&dest);
             }
-            http::download_to_file(&format!("{base}{rel}"), &dest)
-                .map_err(|e| format!("下载 Fabric 依赖失败 {file_name}: {e}"))?;
+            progress::set_detail(file_name);
+            let candidates = library_candidates(base_url, &rel, dl.source);
+            let mut last = String::from("无可用下载源");
+            let mut ok = false;
+            for url in &candidates {
+                match http::download_to_file(url, &dest) {
+                    Ok(_) => {
+                        ok = true;
+                        break;
+                    }
+                    Err(e) => last = e,
+                }
+            }
+            if !ok {
+                return Err(format!("下载 {label} 依赖失败 {file_name}: {last}"));
+            }
         }
         done += 1;
+        progress::count_set(done, total, file_name);
         (dl.progress)(done, total, file_name);
     }
 
     (dl.log)(
-        &format!("Fabric Loader {loader_version} 安装完成（{done} 个依赖库）"),
+        &format!("{label} Loader {loader_version} 安装完成（{done} 个依赖库）"),
         LogLevel::Info,
     );
     Ok(())
@@ -140,6 +204,15 @@ fn require_launcher_profiles(minecraft_root: &Path, log: &LogFn) {
 pub enum InstallerFlavor {
     Forge,
     NeoForge,
+}
+
+impl InstallerFlavor {
+    fn label(self) -> &'static str {
+        match self {
+            InstallerFlavor::Forge => "Forge",
+            InstallerFlavor::NeoForge => "NeoForge",
+        }
+    }
 }
 
 fn installer_candidates(
@@ -283,19 +356,28 @@ fn download_installer(
     let mut last_err = String::from("未知错误");
     for (name, url) in &candidates {
         log(&format!("尝试安装器下载源 {name}: {url}"), LogLevel::Info);
-        match http::get_bytes(url) {
-            Ok(data) => {
-                if data.len() < 1024 || data[0] != 0x50 || data[1] != 0x4B {
+        if let Some(dir) = dest.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        progress::bytes_reset();
+        match http::download_to_file(url, dest) {
+            Ok(len) => {
+                let magic_ok = std::fs::File::open(dest)
+                    .ok()
+                    .and_then(|mut f| {
+                        use std::io::Read;
+                        let mut buf = [0u8; 2];
+                        f.read_exact(&mut buf).ok().map(|_| buf == [0x50, 0x4B])
+                    })
+                    .unwrap_or(false);
+                if len < 1024 || !magic_ok {
                     last_err = format!("{name} 返回的内容不是有效 Jar");
                     log(&last_err, LogLevel::Warn);
+                    let _ = std::fs::remove_file(dest);
                     continue;
                 }
-                if let Some(dir) = dest.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                std::fs::write(dest, &data).map_err(|e| format!("写入安装器失败: {e}"))?;
                 log(
-                    &format!("安装器下载完成：{} 字节", data.len()),
+                    &format!("安装器下载完成：{len} 字节"),
                     LogLevel::Info,
                 );
                 // 校验安装器是否支持静默客户端安装（部分镜像的历史构建只支持服务端/GUI）
@@ -314,7 +396,8 @@ fn download_installer(
         }
     }
     Err(format!(
-        "Forge 安装器下载失败（已尝试 {} 个源）：{last_err}",
+        "{} 安装器下载失败（已尝试 {} 个源）：{last_err}",
+        flavor.label(),
         candidates.len()
     ))
 }
@@ -557,6 +640,11 @@ fn install_loader(
     let versions_root = minecraft_root.join("versions");
     std::fs::create_dir_all(&versions_root).map_err(|e| format!("创建 versions 失败: {e}"))?;
 
+    let (stage_start, stage_end) = progress::current_range();
+    let span = (stage_end - stage_start).max(0.0);
+    let download_end = stage_start + span * 0.25;
+    let install_end = stage_start + span * 0.92;
+
     let installer = std::env::temp_dir().join(format!(
         "forge-installer-{mc_version}-{forge_version}-{}.jar",
         std::process::id()
@@ -569,7 +657,13 @@ fn install_loader(
     );
 
     let result = (|| -> Result<ForgeInstallResult, String> {
-        (dl.progress)(0, 1, "正在下载 Forge 安装器...");
+        progress::stage_bytes(
+            stage_start,
+            download_end,
+            &format!("下载 {} 安装器...", flavor.label()),
+            0,
+        );
+        (dl.progress)(0, 1, &format!("正在下载 {} 安装器...", flavor.label()));
         download_installer(
             flavor,
             mc_version,
@@ -593,12 +687,16 @@ fn install_loader(
         let mut final_name = default_name.clone();
         if has_custom {
             let requested = custom_name.unwrap_or("");
+            let kind = match flavor {
+                InstallerFlavor::Forge => system::LoaderKind::Forge,
+                InstallerFlavor::NeoForge => system::LoaderKind::NeoForge,
+            };
             final_name = system::resolve_instance_name(
                 requested,
                 &default_name,
                 mc_version,
                 &versions_root,
-                system::LoaderKind::Forge,
+                kind,
             )?;
             if final_name != default_name && versions_root.join(&final_name).exists() {
                 return Err(format!(
@@ -611,7 +709,16 @@ fn install_loader(
 
         let before: Vec<String> = system::list_version_dirs(&versions_root);
 
-        (dl.progress)(0, 1, "正在静默安装 Forge（首次安装可能需要几分钟）...");
+        progress::stage(
+            download_end,
+            install_end,
+            &format!("正在静默安装 {}（外部安装器，无实时进度）...", flavor.label()),
+        );
+        (dl.progress)(
+            0,
+            1,
+            &format!("正在静默安装 {}（首次安装可能需要几分钟）...", flavor.label()),
+        );
         run_installer(java, &installer, minecraft_root, &log)
             .inspect_err(|e| append_service_log("forge.installer", "ERROR", e))?;
 
@@ -638,9 +745,11 @@ fn install_loader(
 
         let target = if has_custom { final_name.clone() } else { created.clone() };
         if created != target {
+            progress::stage(install_end, stage_end, "重命名实例");
             (dl.progress)(0, 1, &format!("重命名实例 {created} → {target}"));
             system::rename_version_dir(&versions_root, &created, &target)?;
         }
+        progress::stage(install_end, stage_end, "校验安装结果");
 
         let (verified, summary) = verify_installation(minecraft_root, &target, mc_version);
         append_service_log(
@@ -648,7 +757,7 @@ fn install_loader(
             if verified { "INFO" } else { "WARN" },
             &summary,
         );
-        (dl.progress)(1, 1, &format!("Forge 安装完成：{target}"));
+        (dl.progress)(1, 1, &format!("{} 安装完成：{target}", flavor.label()));
 
         Ok(ForgeInstallResult {
             version_name: target,

@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::services::download::{Downloader, LogFn};
 use crate::services::fabric_ver;
 use crate::services::log::LogLevel;
-use crate::services::{http, modrinth};
+use crate::services::{http, modrinth, progress};
 
 #[derive(Clone, Debug)]
 pub struct ModEntry {
@@ -317,6 +317,8 @@ pub struct InstalledMod {
 fn download_candidate(version: &modrinth::ModVersion) -> Result<Vec<u8>, String> {
     // 自定义加速前缀 → 官方 CDN → MCIM 镜像；大文件自动 Range 分片并行
     let urls = modrinth::version_candidates(version);
+    progress::use_bytes(version.size.max(0) as u64);
+    progress::set_detail(&version.file_name);
     http::get_bytes_multi(&urls, version.size, &version.sha1)
 }
 
@@ -515,6 +517,7 @@ pub fn install_with_dependencies(
             1,
             &format!("下载 {} ({})", version.name, version.version_number),
         );
+        progress::stage(0.0, 1.0, &format!("下载 {}", version.name));
         let data = download_candidate(version)?;
         write_mod(&data, version, mods_dir, None)?;
         count += 1;

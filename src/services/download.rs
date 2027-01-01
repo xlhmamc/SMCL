@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::services::http;
 use crate::services::log::LogLevel;
+use crate::services::progress;
 use crate::services::version;
 
 pub type ProgressFn = Arc<dyn Fn(usize, usize, &str) + Send + Sync>;
@@ -82,6 +83,8 @@ pub struct DownloadItem {
     pub url: String,
     pub path: PathBuf,
     pub sha1: String,
+    /// 文件大小（字节，0 = 未知）；已知时可让进度条按字节平滑推进
+    pub size: i64,
 }
 
 pub struct Downloader {
@@ -119,6 +122,12 @@ impl Downloader {
         let total = items.len();
         if total == 0 {
             return Vec::new();
+        }
+        // 所有条目都有大小信息时，把当前阶段升级为字节进度
+        let all_sized = items.iter().all(|i| i.size > 0);
+        let total_size: u64 = items.iter().map(|i| i.size.max(0) as u64).sum();
+        if all_sized {
+            progress::use_bytes(total_size);
         }
         let queue = Arc::new(Mutex::new(items));
         let cursor = Arc::new(AtomicUsize::new(0));
@@ -161,12 +170,21 @@ impl Downloader {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
+                    crate::services::progress::set_detail(&name);
 
                     let result = fetch_one(source, &item);
 
                     match result {
                         Ok(fresh) => {
                             let c = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            if all_sized {
+                                if !fresh {
+                                    // 已存在的文件不经过下载函数，手动计入已完成字节
+                                    crate::services::progress::bytes_add(item.size.max(0) as u64);
+                                }
+                            } else {
+                                crate::services::progress::count_set(c, total, &name);
+                            }
                             if fresh {
                                 progress(c, total, &name);
                             } else {
@@ -177,6 +195,12 @@ impl Downloader {
                             log(&format!("下载失败 {name}: {e}"), LogLevel::Warn);
                             failures.lock().unwrap().push(e);
                             let c = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            if all_sized {
+                                // 失败项也计入总量，避免进度永远停在 99%
+                                crate::services::progress::bytes_add(item.size.max(0) as u64);
+                            } else {
+                                crate::services::progress::count_set(c, total, &name);
+                            }
                             progress(c, total, &name);
                         }
                     }
@@ -221,6 +245,7 @@ fn fetch_one(source: i32, item: &DownloadItem) -> Result<bool, String> {
             Ok(_) => {
                 if !item.sha1.is_empty() && !http::sha1_matches(&item.path, &item.sha1) {
                     let _ = std::fs::remove_file(&item.path);
+                    progress::bytes_sub(item.size.max(0) as u64);
                     last = format!("SHA1 校验失败：{}", item.path.display());
                     continue;
                 }
@@ -239,11 +264,12 @@ fn dl_log_fallback(message: &str) {
     crate::services::config::append_service_log("download.manifest", "WARN", message);
 }
 
-fn download_item_for(url: &str, path: PathBuf, sha1: &str) -> DownloadItem {
+fn download_item_for(url: &str, path: PathBuf, sha1: &str, size: i64) -> DownloadItem {
     DownloadItem {
         url: url.to_owned(),
         path,
         sha1: sha1.to_owned(),
+        size,
     }
 }
 
@@ -265,6 +291,13 @@ pub fn install_version(
         LogLevel::Info,
     );
 
+    let (stage_start, stage_end) = progress::current_range();
+    let stage_span = (stage_end - stage_start).max(0.0);
+    let info_end = stage_start + stage_span * 0.03;
+    let lib_end = stage_start + stage_span * 0.72;
+    let asset_end = stage_start + stage_span * 0.98;
+    progress::stage(stage_start, info_end, "获取版本信息");
+
     let json_url_r = http::mirror(json_url, dl.source);
     let body = http::get_string(&json_url_r)?;
     let json_path = versions_dir.join(format!("{version_id}.json"));
@@ -277,11 +310,13 @@ pub fn install_version(
     if let Some(client) = root.get("downloads").and_then(|d| d.get("client")) {
         let url = client.get("url").and_then(|u| u.as_str()).unwrap_or("");
         let sha1 = client.get("sha1").and_then(|u| u.as_str()).unwrap_or("");
+        let size = client.get("size").and_then(|s| s.as_i64()).unwrap_or(0);
         if !url.is_empty() {
             items.push(download_item_for(
                 url,
                 versions_dir.join(format!("{version_id}.jar")),
                 sha1,
+                size,
             ));
         }
     }
@@ -302,6 +337,7 @@ pub fn install_version(
                 let path = art.get("path").and_then(|p| p.as_str()).unwrap_or("");
                 let url = art.get("url").and_then(|u| u.as_str()).unwrap_or("");
                 let sha1 = art.get("sha1").and_then(|u| u.as_str()).unwrap_or("");
+                let size = art.get("size").and_then(|s| s.as_i64()).unwrap_or(0);
                 if !path.is_empty() && !url.is_empty() {
                     let dest = libraries_root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
                     let is_native = path.contains("natives") || name.contains("natives-");
@@ -314,7 +350,7 @@ pub fn install_version(
                             native_jars.push(dest.clone());
                         }
                     }
-                    items.push(download_item_for(url, dest, sha1));
+                    items.push(download_item_for(url, dest, sha1, size));
                 }
             }
 
@@ -329,13 +365,14 @@ pub fn install_version(
                         let path = obj.get("path").and_then(|p| p.as_str()).unwrap_or("");
                         let url = obj.get("url").and_then(|u| u.as_str()).unwrap_or("");
                         let sha1 = obj.get("sha1").and_then(|u| u.as_str()).unwrap_or("");
+                        let size = obj.get("size").and_then(|s| s.as_i64()).unwrap_or(0);
                         if !path.is_empty() && !url.is_empty() {
                             let dest =
                                 libraries_root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
                             if !native_jars.contains(&dest) {
                                 native_jars.push(dest.clone());
                             }
-                            items.push(download_item_for(url, dest, sha1));
+                            items.push(download_item_for(url, dest, sha1, size));
                         }
                     }
                 }
@@ -351,6 +388,7 @@ pub fn install_version(
         ),
         LogLevel::Info,
     );
+    progress::stage_counts(info_end, lib_end, "下载游戏依赖库", items.len());
     let failures = dl.fetch_all(items);
     if !failures.is_empty() {
         (dl.log)(
@@ -375,6 +413,7 @@ pub fn install_version(
             let index_dir = minecraft_root.join("assets").join("indexes");
             std::fs::create_dir_all(&index_dir)
                 .map_err(|e| format!("创建资源索引目录失败: {e}"))?;
+            progress::stage(lib_end, lib_end + (asset_end - lib_end) * 0.05, "获取资源索引");
             let text = http::get_string(&http::mirror(index_url, dl.source))?;
             std::fs::write(index_dir.join(format!("{index_id}.json")), &text)
                 .map_err(|e| format!("写入资源索引失败: {e}"))?;
@@ -397,12 +436,19 @@ pub fn install_version(
                                 .join(sub)
                                 .join(hash),
                             sha1: hash.to_owned(),
+                            size: obj.get("size").and_then(|s| s.as_i64()).unwrap_or(0),
                         });
                     }
                 }
                 (dl.log)(
                     &format!("资源对象 {} 个，开始批量下载", assets.len()),
                     LogLevel::Info,
+                );
+                progress::stage_counts(
+                    lib_end + (asset_end - lib_end) * 0.05,
+                    asset_end,
+                    "下载资源文件",
+                    assets.len(),
                 );
                 let failures = dl.fetch_all(assets);
                 if !failures.is_empty() {
@@ -419,11 +465,17 @@ pub fn install_version(
     }
 
     // 解压 natives
+    progress::stage_counts(asset_end, stage_end, "解压原生库", native_jars.len());
     let mut count = 0;
-    for jar in &native_jars {
+    for (i, jar) in native_jars.iter().enumerate() {
         if jar.is_file() {
             count += version::extract_natives(jar, &natives_dir);
         }
+        let name = jar
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        progress::count_set(i + 1, native_jars.len(), &name);
     }
     (dl.log)(
         &format!("原生库解压完成：{count} 个文件"),
@@ -455,6 +507,59 @@ pub fn fetch_fabric_loader_versions(mc_version: &str) -> Result<Vec<String>, Str
             }
         }
     }
+    Ok(out)
+}
+
+/// Quilt Loader 版本号比较：核心版本按数字比较，同核心时正式版 > 预发布版。
+fn quilt_version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let split = |s: &str| -> (Vec<i64>, Option<Vec<i64>>) {
+        match s.split_once('-') {
+            Some((core, pre)) => (parse_versions(core), Some(parse_versions(pre))),
+            None => (parse_versions(s), None),
+        }
+    };
+    let cmp_nums = |x: &[i64], y: &[i64]| -> std::cmp::Ordering {
+        for i in 0..x.len().max(y.len()) {
+            let a = *x.get(i).unwrap_or(&0);
+            let b = *y.get(i).unwrap_or(&0);
+            if a != b {
+                return a.cmp(&b);
+            }
+        }
+        std::cmp::Ordering::Equal
+    };
+    let (ac, ap) = split(a);
+    let (bc, bp) = split(b);
+    match cmp_nums(&ac, &bc) {
+        std::cmp::Ordering::Equal => match (ap, bp) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(x), Some(y)) => cmp_nums(&x, &y),
+        },
+        other => other,
+    }
+}
+
+/// Quilt Loader 版本列表（来自 meta.quiltmc.org v3，按版本号从新到旧）。
+pub fn fetch_quilt_loader_versions(mc_version: &str) -> Result<Vec<String>, String> {
+    let url = format!("https://meta.quiltmc.org/v3/versions/loader/{mc_version}");
+    let v = http::get_json(&url)?;
+    let mut out: Vec<String> = Vec::new();
+    if let Some(list) = v.as_array() {
+        for item in list {
+            if let Some(ver) = item
+                .get("loader")
+                .and_then(|l| l.get("version"))
+                .and_then(|v| v.as_str())
+            {
+                if !out.iter().any(|x| x == ver) {
+                    out.push(ver.to_owned());
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| quilt_version_cmp(b, a));
     Ok(out)
 }
 
