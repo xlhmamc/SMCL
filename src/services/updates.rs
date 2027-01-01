@@ -44,11 +44,8 @@ pub fn check(mods_dir: &Path, mc_version: &str, loader: &str) -> Result<Vec<ModU
         return Ok(Vec::new());
     }
 
-    // 批量反查已安装版本
-    let body = serde_json::json!({ "hashes": hashes, "algorithm": "sha1" });
-    let body = serde_json::to_string(&body).map_err(|e| e.to_string())?;
-    let resp = http::post_json_quick(&format!("https://api.modrinth.com/v2/version_files"), &body)?;
-    let map: Value = serde_json::from_str(&resp).map_err(|e| format!("响应解析失败: {e}"))?;
+    // 批量反查已安装版本（官方 / MCIM 双源）
+    let map: Value = modrinth::version_files(&hashes)?;
     let Some(map) = map.as_object() else {
         return Ok(Vec::new());
     };
@@ -116,34 +113,11 @@ pub fn apply(update: &ModUpdate, mods_dir: &Path) -> Result<PathBuf, String> {
         return Err(format!("非法文件名: {}", update.new_file_name));
     }
 
-    let mut urls = vec![update.url.clone()];
-    if !update.mirror_url.is_empty() && update.mirror_url != update.url {
+    let mut urls = modrinth::cdn_candidates(&update.url);
+    if !update.mirror_url.is_empty() && !urls.iter().any(|u| u == &update.mirror_url) {
         urls.push(update.mirror_url.clone());
     }
-    let mut last = String::from("无可用下载源");
-    let mut data: Option<Vec<u8>> = None;
-    for url in urls {
-        match http::get_bytes(&url) {
-            Ok(bytes) if !bytes.is_empty() => {
-                if update.size > 0 && bytes.len() as i64 != update.size {
-                    last = format!("{url}: 大小校验失败");
-                    continue;
-                }
-                if !update.sha1.is_empty() && !http::sha1_hex(&bytes).eq_ignore_ascii_case(&update.sha1)
-                {
-                    last = format!("{url}: SHA1 校验失败");
-                    continue;
-                }
-                data = Some(bytes);
-                break;
-            }
-            Ok(_) => last = format!("{url}: 内容为空"),
-            Err(e) => last = e,
-        }
-    }
-    let Some(data) = data else {
-        return Err(last);
-    };
+    let data = http::get_bytes_multi(&urls, update.size, &update.sha1)?;
 
     let target_name = if update.disabled {
         format!("{safe_name}.disabled")

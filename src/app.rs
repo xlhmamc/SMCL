@@ -350,6 +350,7 @@ pub enum Event {
     Resources(Vec<crate::services::mods::ModEntry>, Vec<crate::services::mods::ModEntry>),
     InstanceDeleted(Result<String, String>),
     SpeedTest(Vec<Option<u128>>),
+    ModrinthSpeedTest(Vec<Option<u128>>),
     UpdateChecked(Result<Option<crate::services::update::UpdateInfo>, String>),
     LoginOk(String, String, String, String),
     LoginFailed(String),
@@ -432,6 +433,9 @@ pub struct App {
     /// 下载速度测试结果（顺序同下载源索引）
     pub speed_results: Vec<Option<u128>>,
     pub speed_testing: bool,
+    /// Modrinth 接口测速（0 官方 / 1 MCIM）
+    pub modrinth_speed_results: Vec<Option<u128>>,
+    pub modrinth_speed_testing: bool,
     /// 点击光效状态
     pub fx: crate::fx::ClickFx,
     /// 启动器更新检查结果
@@ -498,6 +502,8 @@ impl App {
             java_dl_status: String::new(),
             speed_results: vec![None; 3],
             speed_testing: false,
+            modrinth_speed_results: vec![None; 2],
+            modrinth_speed_testing: false,
             fx: crate::fx::ClickFx::default(),
             update_info: None,
             update_checked: false,
@@ -518,6 +524,11 @@ impl App {
 
         // 网络设置（代理 / 限速）与界面缩放
         crate::services::http::configure(&app.cfg.proxy_url, app.cfg.download_speed_limit);
+        crate::services::http::set_range_chunks(chunk_count_for_threads(app.cfg.threads()));
+        crate::services::modrinth::configure(
+            app.cfg.modrinth_source_index,
+            &app.cfg.modrinth_cdn_prefix,
+        );
         cc.egui_ctx.set_zoom_factor(app.cfg.ui_scale.clamp(0.8, 1.6));
         app.purge_old_logs();
 
@@ -563,6 +574,10 @@ impl App {
                 "settings2" => {
                     app.page = Page::Settings;
                     app.settings_tab = 1;
+                }
+                "settings-network" => {
+                    app.page = Page::Settings;
+                    app.settings_tab = 2;
                 }
                 "accounts" => app.page = Page::Accounts,
                 "dialog-folder" => {
@@ -1343,6 +1358,44 @@ impl App {
         });
     }
 
+    /// Modrinth 接口测速：并行请求官方与 MCIM 的搜索接口（limit=1）。
+    pub fn run_modrinth_speed_test(&mut self) {
+        if self.modrinth_speed_testing {
+            return;
+        }
+        self.modrinth_speed_testing = true;
+        self.modrinth_speed_results = vec![None; 2];
+        let tx = self.tx.clone();
+        self.log("开始 Modrinth 接口测速...");
+        std::thread::spawn(move || {
+            let urls = [
+                "https://api.modrinth.com/v2/search?query=sodium&limit=1",
+                "https://mod.mcimirror.top/modrinth/v2/search?query=sodium&limit=1",
+            ];
+            let mut results: Vec<Option<u128>> = vec![None; 2];
+            let mut handles = Vec::new();
+            for (i, url) in urls.iter().enumerate() {
+                let url = *url;
+                handles.push(std::thread::spawn(move || {
+                    let start = std::time::Instant::now();
+                    // 测速只等 5 秒：慢源尽快标记为不可用，不拖住界面
+                    let ok = crate::services::http::get_json_with_timeout(
+                        url,
+                        std::time::Duration::from_secs(5),
+                    )
+                    .is_ok();
+                    (i, if ok { Some(start.elapsed().as_millis()) } else { None })
+                }));
+            }
+            for h in handles {
+                if let Ok((i, ms)) = h.join() {
+                    results[i] = ms;
+                }
+            }
+            crate::app::emit(&tx, Event::ModrinthSpeedTest(results));
+        });
+    }
+
     pub fn select_version(&mut self, name: Option<String>) {
         // 已安装标记和旧行里的文件路径都属于上一个目标。
         self.browser.installed.clear();
@@ -1789,7 +1842,11 @@ impl App {
                             let tx = self.tx.clone();
                             std::thread::spawn(move || {
                                 for (pid, url) in hits {
-                                    if let Ok(bytes) = crate::services::http::get_bytes(&url) {
+                                    let urls =
+                                        crate::services::modrinth::cdn_candidates(&url);
+                                    if let Ok(bytes) =
+                                        crate::services::http::get_bytes_first(&urls)
+                                    {
                                         crate::app::emit(&tx, Event::Icon(pid, bytes));
                                     }
                                 }
@@ -2158,6 +2215,24 @@ impl App {
                             self.log(format!("下载源测速完成，最快：{name}（{ms} ms）"));
                         }
                         None => self.toast("测速失败，请检查网络"),
+                    }
+                }
+                Event::ModrinthSpeedTest(results) => {
+                    self.modrinth_speed_testing = false;
+                    self.modrinth_speed_results = results;
+                    let best = self
+                        .modrinth_speed_results
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| v.map(|ms| (i, ms)))
+                        .min_by_key(|(_, ms)| *ms);
+                    match best {
+                        Some((i, ms)) => {
+                            let name = if i == 0 { "Modrinth 官方" } else { "MCIM 镜像" };
+                            self.toast(format!("Modrinth 测速完成：{name} 最快（{ms} ms）"));
+                            self.log(format!("Modrinth 测速完成，最快：{name}（{ms} ms）"));
+                        }
+                        None => self.toast("Modrinth 测速失败，请检查网络"),
                     }
                 }
                 Event::UpdateChecked(result) => {
@@ -2813,6 +2888,12 @@ fn digit_key(n: usize) -> egui::Key {
         3 => egui::Key::Num3,
         _ => egui::Key::Num4,
     }
+}
+
+/// 单文件分片数：按并发设置放大，上限 16 路。
+/// 实测 Modrinth CDN 限单连接约 25 KB/s，多路并行可达 120–250 KB/s。
+pub fn chunk_count_for_threads(threads: usize) -> usize {
+    (threads * 2).clamp(2, 16)
 }
 
 #[cfg(test)]

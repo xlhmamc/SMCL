@@ -218,20 +218,19 @@ pub fn apply_offline_skin(
         log(format!(
             "下载 CustomSkinLoader（Minecraft {mc_version} / {loader}）..."
         ));
-        let url = format!(
-            "https://api.modrinth.com/v2/project/{CSL_PROJECT}/version?game_versions={}&loaders={}",
+        let list = crate::services::modrinth::api_get(&format!(
+            "/project/{CSL_PROJECT}/version?game_versions={}&loaders={}",
             urlencode(&format!("[\"{mc_version}\"]")),
             urlencode(&format!("[\"{loader}\"]"))
-        );
-        let list = crate::services::http::get_json(&url)?;
+        ))?;
         // 15.x 的 Universal 在 Forge 47（1.20.1）上会因 JPMS 包冲突起不来，
         // 优先挑加载器专属构建（ForgeV2 / Fabric），Universal 只作兜底。
         let want = match loader {
             "fabric" | "quilt" => "fabric",
             _ => "forgev2",
         };
-        let mut pick_specific: Option<(String, String)> = None;
-        let mut pick_any: Option<(String, String)> = None;
+        let mut pick_specific: Option<(String, String, i64, String)> = None;
+        let mut pick_any: Option<(String, String, i64, String)> = None;
         for v in list.as_array().into_iter().flatten() {
             let loaders_ok = v
                 .get("loaders")
@@ -250,6 +249,13 @@ pub fn apply_offline_skin(
             };
             let fname = f0.get("filename").and_then(|x| x.as_str()).unwrap_or("");
             let furl = f0.get("url").and_then(|x| x.as_str()).unwrap_or("");
+            let fsize = f0.get("size").and_then(|x| x.as_i64()).unwrap_or(0);
+            let fsha1 = f0
+                .get("hashes")
+                .and_then(|h| h.get("sha1"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_owned();
             if !fname.ends_with(".jar") || furl.is_empty() {
                 continue;
             }
@@ -260,20 +266,21 @@ pub fn apply_offline_skin(
                 lower.contains("fabric")
             };
             if specific && pick_specific.is_none() {
-                pick_specific = Some((fname.to_owned(), furl.to_owned()));
+                pick_specific = Some((fname.to_owned(), furl.to_owned(), fsize, fsha1));
                 break;
             }
             if pick_any.is_none() {
-                pick_any = Some((fname.to_owned(), furl.to_owned()));
+                pick_any = Some((fname.to_owned(), furl.to_owned(), fsize, fsha1));
             }
         }
         let pick = pick_specific.or(pick_any);
-        let Some((fname, url)) = pick else {
+        let Some((fname, url, size, sha1)) = pick else {
             return Err(format!(
                 "Modrinth 上没有适用于 {mc_version} / {loader} 的 CustomSkinLoader 构建"
             ));
         };
-        let data = crate::services::http::get_bytes(&url)?;
+        let candidates = crate::services::modrinth::cdn_candidates(&url);
+        let data = crate::services::http::get_bytes_multi(&candidates, size, &sha1)?;
         if data.len() < 1024 {
             return Err("CustomSkinLoader 下载内容异常".to_owned());
         }

@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::services::download::{self, Downloader, LogFn, ProgressFn};
 use crate::services::log::LogLevel;
-use crate::services::{http, loader, system, version};
+use crate::services::{http, loader, modrinth, system, version};
 
 #[derive(Clone, Debug)]
 pub struct PackFile {
@@ -501,28 +501,21 @@ pub fn export(
         }
     }
     if !jar_hashes.is_empty() {
-        if let Ok(body) = serde_json::to_string(&serde_json::json!({
-            "hashes": jar_hashes,
-            "algorithm": "sha1"
-        })) {
-            if let Ok(resp) =
-                http::post_json_quick("https://api.modrinth.com/v2/version_files", &body)
-            {
-                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&resp) {
-                    for (hash, info) in map {
-                        let url = info
-                            .get("files")
-                            .and_then(|f| f.as_array())
-                            .and_then(|f| f.iter().find(|x| {
-                                x.get("primary").and_then(|p| p.as_bool()).unwrap_or(false)
-                            }))
-                            .and_then(|f| f.get("url"))
-                            .and_then(|u| u.as_str())
-                            .unwrap_or("");
-                        if !url.is_empty() {
-                            hash_to_version.insert(hash, info);
-                        }
-                    }
+        if let Ok(Value::Object(map)) = modrinth::version_files(&jar_hashes) {
+            for (hash, info) in map {
+                let url = info
+                    .get("files")
+                    .and_then(|f| f.as_array())
+                    .and_then(|f| {
+                        f.iter().find(|x| {
+                            x.get("primary").and_then(|p| p.as_bool()).unwrap_or(false)
+                        })
+                    })
+                    .and_then(|f| f.get("url"))
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("");
+                if !url.is_empty() {
+                    hash_to_version.insert(hash, info);
                 }
             }
         }

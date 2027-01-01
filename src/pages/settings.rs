@@ -534,12 +534,102 @@ fn network(app: &mut App, ui: &mut Ui) {
         );
     });
 
+    group(ui, "Modrinth 源", |ui| {
+        widgets::hint_wrapped(
+            ui,
+            "Modrinth 官方接口在部分网络下不稳定；MCIM 镜像（mod.mcimirror.top）缓存了模组元数据，但文件下载仍会跳回官方 CDN。",
+        );
+        ui.add_space(4.0);
+        let options = [
+            "自动（官方优先，失败后暂用 MCIM 镜像）",
+            "仅官方",
+            "镜像优先（MCIM，中国大陆推荐）",
+        ];
+        for (i, label) in options.iter().enumerate() {
+            let selected = app.cfg.modrinth_source_index == i as i32;
+            if widgets::radio(ui, selected, label, 520.0) && !selected {
+                app.cfg.modrinth_source_index = i as i32;
+                app.mark_dirty();
+                crate::services::modrinth::configure(
+                    app.cfg.modrinth_source_index,
+                    &app.cfg.modrinth_cdn_prefix,
+                );
+                app.toast(format!("Modrinth 接口源已切换为 {label}"));
+            }
+        }
+        ui.add_space(8.0);
+        let mut prefix = app.cfg.modrinth_cdn_prefix.clone();
+        let resp = widgets::field(ui, "自定义文件加速前缀", &mut prefix, "https://你的反代地址");
+        if resp.changed() {
+            app.cfg.modrinth_cdn_prefix = prefix.clone();
+            app.mark_dirty();
+            crate::services::modrinth::configure(app.cfg.modrinth_source_index, &prefix);
+        }
+        widgets::hint_wrapped(
+            ui,
+            "可选：替换文件链接中的 https://cdn.modrinth.com（如自建 Cloudflare Worker / nginx 反代）；留空则直连官方 CDN。大文件自动多连接分片下载。",
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if widgets::button(
+                ui,
+                Btn::new(
+                    if app.modrinth_speed_testing {
+                        "测速中..."
+                    } else {
+                        "Modrinth 测速"
+                    },
+                    BtnKind::Secondary,
+                )
+                .h(32.0)
+                .small()
+                .icon(Icon::Refresh)
+                .enabled(!app.modrinth_speed_testing),
+            ) {
+                app.run_modrinth_speed_test();
+            }
+            let names = ["官方", "MCIM"];
+            for (i, name) in names.iter().enumerate() {
+                let text = match app.modrinth_speed_results.get(i).and_then(|v| *v) {
+                    Some(ms) if ms < 900 => format!("{name} {ms} ms"),
+                    Some(ms) if ms < 2500 => format!("{name} {ms} ms（一般）"),
+                    Some(ms) => format!("{name} {ms} ms（慢）"),
+                    None => format!("{name} —"),
+                };
+                let tone = match app.modrinth_speed_results.get(i).and_then(|v| *v) {
+                    Some(ms) if ms < 900 => OK_TEXT,
+                    Some(_) => Color32::from_rgb(0xa4, 0x76, 0x1a),
+                    None => MUTED_SOFT,
+                };
+                widgets::badge(ui, &text, CHIP_BG, tone);
+                if app.modrinth_speed_results.get(i).and_then(|v| *v).is_some()
+                    && widgets::clickable_text(ui, "用这个", Color32::from_rgb(0x16, 0x8d, 0xc3))
+                {
+                    app.cfg.modrinth_source_index = if i == 0 {
+                        crate::services::modrinth::SOURCE_AUTO
+                    } else {
+                        crate::services::modrinth::SOURCE_MIRROR
+                    };
+                    app.mark_dirty();
+                    crate::services::modrinth::configure(
+                        app.cfg.modrinth_source_index,
+                        &app.cfg.modrinth_cdn_prefix,
+                    );
+                    app.toast(format!("Modrinth 源已切换为 {name}"));
+                }
+            }
+        });
+    });
+
     group(ui, "并发与限速", |ui| {
         let mut threads = app.cfg.max_download_threads;
         let before = threads;
         widgets::slider_row(ui, "最大并发下载数", &mut threads, 1, 64, "");
         if threads != before {
             app.cfg.max_download_threads = threads;
+            crate::services::http::set_range_chunks(
+                crate::app::chunk_count_for_threads(threads as usize),
+            );
             app.mark_dirty();
         }
         ui.horizontal(|ui| {
@@ -548,6 +638,9 @@ fn network(app: &mut App, ui: &mut Ui) {
                     .map(|n| n.get())
                     .unwrap_or(4);
                 app.cfg.max_download_threads = (cpu * 2).clamp(4, 32) as i32;
+                crate::services::http::set_range_chunks(
+                    crate::app::chunk_count_for_threads(app.cfg.max_download_threads as usize),
+                );
                 app.mark_dirty();
                 app.toast(format!("已设为 {} 个线程", app.cfg.max_download_threads));
             }

@@ -137,6 +137,12 @@ pub struct LauncherConfig {
     /// 版本清单来源：-1 跟随下载源，0 BMCLAPI，1 MCBBS，2 官方
     #[serde(rename = "ManifestSourceIndex")]
     pub manifest_source_index: i32,
+    /// Modrinth 接口源：0 自动（官方优先，失败回退 MCIM），1 仅官方，2 镜像优先（MCIM）
+    #[serde(rename = "ModrinthSourceIndex")]
+    pub modrinth_source_index: i32,
+    /// Modrinth 文件 CDN 自定义加速前缀（替换 https://cdn.modrinth.com；空 = 不使用）
+    #[serde(rename = "ModrinthCdnPrefix")]
+    pub modrinth_cdn_prefix: String,
     /// 下载限速 KB/s，0 = 不限
     #[serde(rename = "DownloadSpeedLimit")]
     pub download_speed_limit: i32,
@@ -189,6 +195,8 @@ impl Default for LauncherConfig {
             window_width: 1180.0,
             window_height: 780.0,
             manifest_source_index: -1,
+            modrinth_source_index: 0,
+            modrinth_cdn_prefix: String::new(),
             download_speed_limit: 0,
             proxy_url: String::new(),
             auto_select_java: true,

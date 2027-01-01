@@ -280,6 +280,82 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    // 诊断：`smcl --probe-modrinth <query> [source] [prefix]` 搜索模组并打印结果
+    if std::env::args().nth(1).as_deref() == Some("--probe-modrinth") {
+        let query = std::env::args().nth(2).unwrap_or_else(|| "sodium".to_owned());
+        let source = std::env::args()
+            .nth(3)
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0);
+        let prefix = std::env::args().nth(4).unwrap_or_default();
+        services::modrinth::configure(source, &prefix);
+        let start = std::time::Instant::now();
+        match services::modrinth::search_typed(&query, "1.20.1", "fabric", 0, 5, 0, "mod") {
+            Ok(page) => {
+                println!(
+                    "OK total={} hits={} elapsed={} ms",
+                    page.total,
+                    page.hits.len(),
+                    start.elapsed().as_millis()
+                );
+                for h in page.hits.iter().take(5) {
+                    println!("  {} | {} | {}", h.project_id, h.title, h.downloads);
+                }
+            }
+            Err(e) => println!("ERR {e}"),
+        }
+        return Ok(());
+    }
+
+    // 诊断：`smcl --probe-modrinth-download <project> [mc] [loader] [source] [prefix]` 下载首个兼容版本
+    if std::env::args().nth(1).as_deref() == Some("--probe-modrinth-download") {
+        let project = std::env::args().nth(2).unwrap_or_else(|| "sodium".to_owned());
+        let mc = std::env::args().nth(3).unwrap_or_else(|| "1.20.1".to_owned());
+        let loader = std::env::args().nth(4).unwrap_or_else(|| "fabric".to_owned());
+        let source = std::env::args()
+            .nth(5)
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0);
+        let prefix = std::env::args().nth(6).unwrap_or_default();
+        services::modrinth::configure(source, &prefix);
+        services::http::set_range_chunks(12);
+        let start = std::time::Instant::now();
+        match services::modrinth::compatible_versions(&project, &mc, &loader) {
+            Ok(list) => {
+                println!(
+                    "versions={} elapsed={} ms",
+                    list.len(),
+                    start.elapsed().as_millis()
+                );
+                if let Some(v) = list.first() {
+                    println!(
+                        "first={} {} size={} candidates={:?}",
+                        v.version_number,
+                        v.file_name,
+                        v.size,
+                        services::modrinth::version_candidates(v)
+                    );
+                    let t = std::time::Instant::now();
+                    match services::mods::download_version_file(v) {
+                        Ok(data) => {
+                            let secs = t.elapsed().as_secs_f64().max(0.001);
+                            println!(
+                                "DOWNLOAD OK {} bytes in {:.2}s ({:.1} KB/s) sha1={}",
+                                data.len(),
+                                secs,
+                                data.len() as f64 / 1024.0 / secs,
+                                services::http::sha1_hex(&data)
+                            );
+                        }
+                        Err(e) => println!("DOWNLOAD ERR {e}"),
+                    }
+                }
+            }
+            Err(e) => println!("ERR {e}"),
+        }
+        return Ok(());
+    }
+
     // 诊断：`smcl --probe <url>` 直接请求并打印结果（排查镜像源/网络问题）
     if let Some(url) = std::env::args().nth(2) {
         if std::env::args().nth(1).as_deref() == Some("--probe") {

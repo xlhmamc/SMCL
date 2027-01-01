@@ -315,39 +315,9 @@ pub struct InstalledMod {
 }
 
 fn download_candidate(version: &modrinth::ModVersion) -> Result<Vec<u8>, String> {
-    let mut urls: Vec<String> = vec![version.download_url.clone()];
-    if !version.mirror_url.is_empty() && version.mirror_url != version.download_url {
-        urls.push(version.mirror_url.clone());
-    }
-    let mut last = String::from("无可用下载源");
-    for url in urls {
-        match http::get_bytes(&url) {
-            Ok(data) => {
-                if data.is_empty() {
-                    last = format!("{url}: 内容为空");
-                    continue;
-                }
-                if version.size > 0 && data.len() as i64 != version.size {
-                    last = format!(
-                        "{url}: 大小校验失败（期望 {}，实际 {}）",
-                        version.size,
-                        data.len()
-                    );
-                    continue;
-                }
-                if !version.sha1.is_empty() {
-                    let actual = http::sha1_hex(&data);
-                    if !actual.eq_ignore_ascii_case(&version.sha1) {
-                        last = format!("{url}: SHA1 校验失败");
-                        continue;
-                    }
-                }
-                return Ok(data);
-            }
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
+    // 自定义加速前缀 → 官方 CDN → MCIM 镜像；大文件自动 Range 分片并行
+    let urls = modrinth::version_candidates(version);
+    http::get_bytes_multi(&urls, version.size, &version.sha1)
 }
 
 /// 下载单个版本文件（供资源包/光影使用，带大小与 SHA1 校验）。
@@ -606,7 +576,7 @@ pub fn icon_bytes(minecraft_root: &Path, jar: &Path, project_id: &str) -> Option
         return None;
     }
     let url = modrinth::project_icon_url(project_id)?;
-    let data = http::get_bytes(&url).ok()?;
+    let data = http::get_bytes_first(&modrinth::cdn_candidates(&url)).ok()?;
     let _ = std::fs::create_dir_all(&cache_dir);
     let _ = std::fs::write(&cache, &data);
     Some(data)

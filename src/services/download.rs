@@ -203,8 +203,15 @@ fn fetch_one(source: i32, item: &DownloadItem) -> Result<bool, String> {
         http::mirror(&item.url, source)
     };
     // 镜像偶发断连：每个文件最多重试 3 次（含一次回退到官方源）
-    let mut candidates = vec![url.clone()];
-    if url != item.url {
+    let mut candidates: Vec<String> = Vec::new();
+    if item.url.contains("cdn.modrinth.com") {
+        // Modrinth 内容文件：自定义加速前缀 → 官方 CDN → MCIM 镜像
+        candidates.extend(crate::services::modrinth::cdn_candidates(&item.url));
+    }
+    if !candidates.iter().any(|u| u == &url) {
+        candidates.push(url.clone());
+    }
+    if url != item.url && !candidates.iter().any(|u| u == &item.url) {
         candidates.push(item.url.clone());
     }
     let mut last = String::from("未知错误");

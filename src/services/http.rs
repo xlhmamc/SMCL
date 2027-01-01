@@ -1,6 +1,6 @@
 //! HTTP 访问层：单一 ureq Agent（rustls + ring）、镜像源改写、超时与错误归一化。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,8 @@ pub static USER_AGENT: &str = "SMCL/0.2 (Minecraft Launcher; +https://github.com
 static PROXY: OnceLock<Mutex<String>> = OnceLock::new();
 /// 下载限速（字节/秒，0 = 不限）。
 static SPEED_LIMIT: AtomicU64 = AtomicU64::new(0);
+/// 单文件分片并行下载的最大连接数（1 = 关闭分片）。
+static RANGE_CHUNKS: AtomicUsize = AtomicUsize::new(6);
 
 struct Agents {
     proxy: String,
@@ -80,6 +82,15 @@ fn agent_pair() -> (Arc<ureq::Agent>, Arc<ureq::Agent>) {
     (Arc::new(a.general.clone()), Arc::new(a.api.clone()))
 }
 
+/// 设置单文件分片并行下载的连接数（由「最大并发下载数」同步，上限 16）。
+pub fn set_range_chunks(n: usize) {
+    RANGE_CHUNKS.store(n.clamp(1, 16), Ordering::Relaxed);
+}
+
+pub fn range_chunks() -> usize {
+    RANGE_CHUNKS.load(Ordering::Relaxed)
+}
+
 /// 应用网络设置（代理与限速）。可在运行期多次调用。
 pub fn configure(proxy: &str, speed_limit_kbps: i32) {
     if let Ok(mut p) = proxy_slot().lock() {
@@ -137,6 +148,47 @@ pub fn get_json_quick(url: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(&text).map_err(|e| format!("{url}: JSON 解析失败: {e}"))
 }
 
+/// 带单次总超时的 JSON GET（用于自动探测时快速放弃慢源）。
+pub fn get_json_with_timeout(
+    url: &str,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let (_, api_agent) = agent_pair();
+    let resp = api_agent
+        .get(url)
+        .config()
+        .timeout_global(Some(timeout))
+        .build()
+        .call()
+        .map_err(|e| format!("{url}: {e}"))?;
+    let text = resp
+        .into_body()
+        .read_to_string()
+        .map_err(|e| format!("{url}: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("{url}: JSON 解析失败: {e}"))
+}
+
+/// 带单次总超时的 JSON POST。
+pub fn post_json_with_timeout(
+    url: &str,
+    body: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let (_, api_agent) = agent_pair();
+    let resp = api_agent
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .config()
+        .timeout_global(Some(timeout))
+        .build()
+        .send(body)
+        .map_err(|e| format!("{url}: {e}"))?;
+    resp.into_body()
+        .read_to_string()
+        .map_err(|e| format!("{url}: {e}"))
+}
+
 pub fn post_json_quick(url: &str, body: &str) -> Result<String, String> {
     let (_, api_agent) = agent_pair();
     let resp = api_agent
@@ -166,6 +218,214 @@ pub fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
         .limit(512_u64 * 1024 * 1024)
         .read_to_vec()
         .map_err(|e| format!("{url}: {e}"))
+}
+
+/// 依次尝试候选地址，返回第一个非空响应（图标等小文件用）。
+pub fn get_bytes_first(urls: &[String]) -> Result<Vec<u8>, String> {
+    let mut last = String::from("无可用下载源");
+    for url in urls {
+        match get_bytes(url) {
+            Ok(data) if !data.is_empty() => return Ok(data),
+            Ok(_) => last = format!("{url}: 内容为空"),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+// ---------------- 多连接分片下载 ----------------
+
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+/// 小于该阈值不做分片（连接建立开销不划算）。
+const PARALLEL_MIN_SIZE: u64 = 256 * 1024;
+/// 每个分片的最小字节数。
+const MIN_CHUNK_SIZE: u64 = 128 * 1024;
+
+/// 解析 `Content-Range: bytes 0-0/12345` 中的总长度。
+fn range_total(value: &str) -> Option<u64> {
+    let (_, total) = value.rsplit_once('/')?;
+    total.trim().parse::<u64>().ok()
+}
+
+/// 单连接下载（最多 3 次重试，带空内容与长度检查）。
+fn get_bytes_retry(url: &str) -> Result<Vec<u8>, String> {
+    let (agent, _) = agent_pair();
+    let mut last = format!("{url}: 未知错误");
+    for attempt in 0..3 {
+        match agent.get(url).call() {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                if !(200..300).contains(&status) {
+                    last = format!("{url}: HTTP {status}");
+                } else {
+                    match resp
+                        .into_body()
+                        .with_config()
+                        .limit(MAX_DOWNLOAD_BYTES + 1)
+                        .read_to_vec()
+                    {
+                        Ok(data) if !data.is_empty() => return Ok(data),
+                        Ok(_) => last = format!("{url}: 内容为空"),
+                        Err(e) => last = format!("{url}: {e}"),
+                    }
+                }
+            }
+            Err(e) => last = format!("{url}: {e}"),
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(300 * (attempt as u64 + 1)));
+        }
+    }
+    Err(last)
+}
+
+/// 探测服务器是否支持 Range 并返回文件总长度；不支持返回 None。
+fn probe_range_total(url: &str) -> Option<u64> {
+    let (agent, _) = agent_pair();
+    let resp = agent
+        .get(url)
+        .header("Range", "bytes=0-0")
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .call()
+        .ok()?;
+    if resp.status().as_u16() != 206 {
+        return None;
+    }
+    let total = resp
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(range_total);
+    // 读掉 1 字节响应体以便连接回收
+    let _ = resp.into_body().with_config().limit(64).read_to_vec();
+    total
+}
+
+/// 下载单个分片：必须返回 206 且字节数完全吻合，失败最多重试 3 次。
+fn range_chunk(url: &str, start: u64, end: u64) -> Result<Vec<u8>, String> {
+    let (agent, _) = agent_pair();
+    let want = (end - start + 1) as usize;
+    let mut last = format!("{url}: 未知错误");
+    for attempt in 0..4 {
+        let resp = agent
+            .get(url)
+            .header("Range", &format!("bytes={start}-{end}"))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .call();
+        match resp {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                if status == 206 {
+                    match resp
+                        .into_body()
+                        .with_config()
+                        .limit(want as u64 + 1024)
+                        .read_to_vec()
+                    {
+                        Ok(data) if data.len() == want => return Ok(data),
+                        Ok(data) => {
+                            last = format!(
+                                "{url}: 分片 {start}-{end} 长度不符（期望 {want}，实际 {}）",
+                                data.len()
+                            );
+                        }
+                        Err(e) => last = format!("{url}: {e}"),
+                    }
+                } else {
+                    last = format!("{url}: 分片请求返回 HTTP {status}");
+                }
+            }
+            Err(e) => last = format!("{url}: {e}"),
+        }
+        if attempt < 3 {
+            std::thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1)));
+        }
+    }
+    Err(last)
+}
+
+/// 用 Range 把文件拆成多片并行拉取，再按顺序拼接。
+fn download_parallel(url: &str, size: u64) -> Result<Vec<u8>, String> {
+    let total = match probe_range_total(url) {
+        Some(total) if total == size => total,
+        Some(total) => {
+            return Err(format!(
+                "{url}: 服务器报告大小 {total} 与期望 {size} 不符"
+            ))
+        }
+        None => return Err(format!("{url}: 服务器不支持 Range 分片")),
+    };
+    let chunks = range_chunks().min(((total / MIN_CHUNK_SIZE).max(1)) as usize);
+    if chunks <= 1 {
+        return get_bytes_retry(url);
+    }
+    let chunk_size = total.div_ceil(chunks as u64);
+    let mut parts: Vec<Result<Vec<u8>, String>> = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for i in 0..chunks {
+            let start = i as u64 * chunk_size;
+            if start >= total {
+                break;
+            }
+            let end = (start + chunk_size - 1).min(total - 1);
+            handles.push(scope.spawn(move || range_chunk(url, start, end)));
+        }
+        for h in handles {
+            parts.push(h.join().unwrap_or_else(|_| Err(format!("{url}: 分片线程异常"))));
+        }
+    });
+    let mut out = Vec::with_capacity(total as usize);
+    for part in parts {
+        out.extend_from_slice(&part?);
+    }
+    if out.len() as u64 != total {
+        return Err(format!(
+            "{url}: 分片总长度不符（期望 {total}，实际 {}）",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// 多候选地址下载到内存：按顺序回退；大文件自动 Range 分片并行，失败退回单连接。
+/// `expected_size` 为 0 表示未知大小；`sha1` 非空时校验整文件 SHA1。
+pub fn get_bytes_multi(urls: &[String], expected_size: i64, sha1: &str) -> Result<Vec<u8>, String> {
+    let mut last = String::from("无可用下载源");
+    for url in urls {
+        let result = (|| -> Result<Vec<u8>, String> {
+            let data = if expected_size > 0 && (expected_size as u64) >= PARALLEL_MIN_SIZE {
+                match download_parallel(url, expected_size as u64) {
+                    Ok(data) => data,
+                    Err(e) => {
+                        // 分片链路失败时退回单连接再试一次
+                        get_bytes_retry(url).map_err(|e2| format!("{e} / 单连接: {e2}"))?
+                    }
+                }
+            } else {
+                get_bytes_retry(url)?
+            };
+            if expected_size > 0 && data.len() as i64 != expected_size {
+                return Err(format!(
+                    "{url}: 大小校验失败（期望 {expected_size}，实际 {}）",
+                    data.len()
+                ));
+            }
+            if !sha1.is_empty() && !sha1_hex(&data).eq_ignore_ascii_case(sha1) {
+                return Err(format!("{url}: SHA1 校验失败"));
+            }
+            Ok(data)
+        })();
+        match result {
+            Ok(data) => return Ok(data),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 pub fn post_json(url: &str, body: &str) -> Result<String, String> {
