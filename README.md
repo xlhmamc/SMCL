@@ -1,7 +1,7 @@
 # SMCL — Schale Minecraft Launcher
 
 > 用 **Rust + egui** 和DeepSeek重写并重新设计前端（Blue Archive 风格）的 Minecraft 启动器。
-> 单一可执行文件、跨平台、无运行时依赖，release 体积约 **8.3 MB**。
+> 单一可执行文件、跨平台、无运行时依赖，release 体积约 **9.1 MB**。
 
 原项目是基于 .NET 10 + Avalonia 的框架依赖部署版本（需要用户自备 .NET 运行时）。
 本次重写保留全部业务语义（配置格式、实例目录约定、下载/安装/启动流程、Modrinth 交互），
@@ -343,6 +343,8 @@ SMCL_WINDOW_SIZE=960x640            # 覆盖初始窗口尺寸（窄窗口验收
   取消后后台线程立即退出、不再弹错误提示。已用真实 Microsoft 账户在真机完成完整正版登录并通过账户审核白名单。
 
 - HMCL 外部实例模组搜索（v1.0.1）：读取 HMCL 合并版本 JSON 的 `patches`，正确区分 Minecraft 基础版本与 Fabric/Forge/NeoForge 加载器；切换根目录/目标实例时自动重新搜索，并丢弃过期后台结果。
+
+- Quilt 与全局进度（v1.0.2）：`--install-quilt 1.20.1 0.31.0-beta.9` 安装 11 个依赖库，`--probe-launch` 主类为 `org.quiltmc.loader.impl.launch.knot.KnotClient`；下载页 Quilt 版本列表实测拉到 313 个版本；安装 Sodium 与导入 `progress-test.mrpack` 时进度条按字节推进并正常完成。
 
 - 实例重命名（v1.0.0）：`1.20.1-forge-47.1.84` → `ForgeTest` 真实点击验证：输入框可正常输入、
   确认后目录/JSON 文件名/`id`/`SelectedGameVersion` 同步更新，`inheritsFrom` 与 Forge 库保留，刷新版本列表后名称生效；
