@@ -275,6 +275,8 @@ pub struct InstanceState {
     pub updates: Vec<crate::services::updates::ModUpdate>,
     pub updates_checked: bool,
     pub updates_busy: bool,
+    /// 最近一次检查中因不在 Modrinth 而跳过的模组数
+    pub updates_skipped: usize,
     /// 崩溃诊断
     pub crash: Option<crate::services::crash::CrashAnalysis>,
     pub crash_checked: bool,
@@ -300,6 +302,7 @@ impl Default for InstanceState {
             updates: Vec::new(),
             updates_checked: false,
             updates_busy: false,
+            updates_skipped: 0,
             crash: None,
             crash_checked: false,
             resourcepacks: Vec::new(),
@@ -343,7 +346,7 @@ pub enum Event {
     Worlds(Vec<crate::services::worlds::WorldInfo>),
     Integrity(crate::services::integrity::CheckReport),
     IntegrityRepaired(Result<usize, String>),
-    ModUpdates(Result<Vec<crate::services::updates::ModUpdate>, String>),
+    ModUpdates(Result<crate::services::updates::CheckReport, String>),
     ModUpdated(Result<String, String>),
     Crash(Option<crate::services::crash::CrashAnalysis>),
     JavaInstalled(Result<(String, String), String>),
@@ -938,8 +941,13 @@ impl App {
         let (mc, loader) = system::resource_target(&self.cfg.minecraft_root, &name);
         let tx = self.tx.clone();
         self.inst.updates_busy = true;
+        self.busy = true;
+        self.docker.progress = 0.0;
+        self.docker.progress_indeterminate = true;
+        self.docker.status = "正在检查模组更新...".to_owned();
         self.log("正在检查模组更新（Modrinth 版本比对）...");
         std::thread::spawn(move || {
+            let _task = crate::services::progress::begin("检查模组更新");
             let result = crate::services::updates::check(&mods_dir, &mc, loader);
             crate::app::emit(&tx, Event::ModUpdates(result));
         });
@@ -2111,18 +2119,44 @@ impl App {
                 Event::ModUpdates(result) => {
                     self.inst.updates_busy = false;
                     self.inst.updates_checked = true;
+                    self.busy = false;
+                    self.docker.progress_indeterminate = false;
                     match result {
-                        Ok(list) => {
-                            if list.is_empty() {
-                                self.toast("所有模组均为最新");
-                                self.log("模组更新检查完成：没有可更新的模组");
+                        Ok(report) => {
+                            let skipped = report.skipped_not_on_modrinth;
+                            self.inst.updates_skipped = skipped;
+                            let skip_note = if skipped > 0 {
+                                format!("，已跳过 {skipped} 个未收录于 Modrinth 的模组")
                             } else {
-                                self.toast(format!("发现 {} 个可更新的模组", list.len()));
-                                self.log(format!("模组更新检查完成：{} 个可更新", list.len()));
+                                String::new()
+                            };
+                            if report.updates.is_empty() {
+                                if report.total == 0 {
+                                    self.toast("该实例没有模组");
+                                    self.log("模组更新检查完成：mods 目录为空");
+                                } else {
+                                    self.toast(format!("没有可更新的模组{skip_note}"));
+                                    self.log(format!(
+                                        "模组更新检查完成：没有可更新的模组（共 {} 个，Modrinth 匹配 {} 个{skip_note}）",
+                                        report.total, report.matched
+                                    ));
+                                }
+                            } else {
+                                self.toast(format!(
+                                    "发现 {} 个可更新的模组{skip_note}",
+                                    report.updates.len()
+                                ));
+                                self.log(format!(
+                                    "模组更新检查完成：{} 个可更新（共 {} 个，Modrinth 匹配 {} 个{skip_note}）",
+                                    report.updates.len(),
+                                    report.total,
+                                    report.matched
+                                ));
                             }
-                            self.inst.updates = list;
+                            self.inst.updates = report.updates;
                         }
                         Err(e) => {
+                            self.inst.updates_skipped = 0;
                             self.log_error(format!("检查模组更新失败：{e}"));
                             self.toast("检查更新失败（网络或 API 限流）");
                         }

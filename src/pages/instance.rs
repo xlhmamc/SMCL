@@ -662,20 +662,45 @@ fn mod_manager(app: &mut App, ui: &mut Ui) {
         }
         if app.inst.updates_busy {
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                widgets::spinner(ui, 14.0, MUTED);
-                widgets::galley(
-                    ui,
-                    "正在与 Modrinth 比对版本...",
-                    F_CAPTION,
-                    MUTED,
-                    false,
-                    ui.available_width() - 22.0,
-                );
-            });
             if app.busy {
-                app.progress_bar(ui);
+                let label = if app.docker.status.is_empty() {
+                    "正在与 Modrinth 比对版本...".to_owned()
+                } else {
+                    app.docker.status.clone()
+                };
+                widgets::progress_labelled_ex(
+                    ui,
+                    app.docker.progress,
+                    &label,
+                    app.docker.progress_indeterminate,
+                );
+            } else {
+                ui.horizontal(|ui| {
+                    widgets::spinner(ui, 14.0, MUTED);
+                    widgets::galley(
+                        ui,
+                        "正在与 Modrinth 比对版本...",
+                        F_CAPTION,
+                        MUTED,
+                        false,
+                        ui.available_width() - 22.0,
+                    );
+                });
             }
+        }
+        if app.inst.updates_checked && !app.inst.updates_busy && app.inst.updates_skipped > 0 {
+            ui.add_space(4.0);
+            widgets::galley(
+                ui,
+                &format!(
+                    "已跳过 {} 个未收录于 Modrinth 的模组",
+                    app.inst.updates_skipped
+                ),
+                F_CAPTION,
+                MUTED_SOFT,
+                false,
+                ui.available_width(),
+            );
         }
 
         if !app.inst.status.is_empty() {

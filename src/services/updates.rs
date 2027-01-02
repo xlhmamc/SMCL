@@ -22,36 +22,102 @@ pub struct ModUpdate {
     pub disabled: bool,
 }
 
+/// 更新检查结果：可更新列表与跳过统计。
+#[derive(Clone, Debug, Default)]
+pub struct CheckReport {
+    /// 可更新的模组（按文件名排序）
+    pub updates: Vec<ModUpdate>,
+    /// mods 目录中的模组总数
+    pub total: usize,
+    /// 在 Modrinth 中匹配到的模组数
+    pub matched: usize,
+    /// 不在 Modrinth 收录范围内（按 SHA1 查不到）而跳过的模组数
+    pub skipped_not_on_modrinth: usize,
+}
+
+/// `/version_files` 每次请求的哈希数量上限，避免模组很多时请求体过大。
+const HASH_BATCH: usize = 100;
+
+struct LocalMod {
+    hash: String,
+    path: PathBuf,
+    file_name: String,
+    disabled: bool,
+}
+
 /// 检查 mods 目录内可更新的模组（只比较 release/beta 候选中的最新一条）。
-pub fn check(mods_dir: &Path, mc_version: &str, loader: &str) -> Result<Vec<ModUpdate>, String> {
+///
+/// 不在 Modrinth 数据库中的模组（本地自制、其他平台安装等）会直接跳过并计入
+/// [`CheckReport::skipped_not_on_modrinth`]，不会中断其余模组的检查。
+pub fn check(mods_dir: &Path, mc_version: &str, loader: &str) -> Result<CheckReport, String> {
     let entries = mods::list(mods_dir);
+    let mut report = CheckReport {
+        total: entries.len(),
+        ..Default::default()
+    };
     if entries.is_empty() {
-        return Ok(Vec::new());
+        progress::stage(0.95, 1.0, "没有可检查的模组");
+        return Ok(report);
     }
 
-    // sha1 → 本地文件
-    let mut hashes: Vec<String> = Vec::new();
-    let mut by_hash: std::collections::HashMap<String, (PathBuf, String, bool)> =
-        std::collections::HashMap::new();
-    for e in &entries {
-        let Some(hash) = http::sha1_file(&e.path) else {
+    // 1. 计算本地 jar 的 SHA1（跳过无法读取的文件）
+    progress::stage_counts(0.0, 0.10, "计算模组文件哈希", entries.len());
+    let mut local: Vec<LocalMod> = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        let detail = format!("计算哈希 {}/{} · {}", i + 1, entries.len(), e.file_name);
+        if let Some(hash) = http::sha1_file(&e.path) {
+            local.push(LocalMod {
+                hash,
+                path: e.path.clone(),
+                file_name: e.file_name.clone(),
+                disabled: !e.enabled,
+            });
+        }
+        progress::count_set(i + 1, entries.len(), &detail);
+    }
+    if local.is_empty() {
+        progress::stage(0.95, 1.0, "汇总更新结果");
+        return Ok(report);
+    }
+
+    // 2. 批量反查已安装版本（官方 / MCIM 双源），按批分段并推进进度
+    let mut unique_hashes: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for m in &local {
+        if seen.insert(m.hash.clone()) {
+            unique_hashes.push(m.hash.clone());
+        }
+    }
+    let batches: Vec<&[String]> = unique_hashes.chunks(HASH_BATCH).collect();
+    let mut matched_map: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+    if batches.len() <= 1 {
+        progress::stage(0.10, 0.35, "查询 Modrinth 文件索引");
+    } else {
+        progress::stage_counts(0.10, 0.35, "查询 Modrinth 文件索引", batches.len());
+    }
+    for (i, batch) in batches.iter().enumerate() {
+        let map = modrinth::version_files(batch)?;
+        if let Some(obj) = map.as_object() {
+            for (hash, info) in obj {
+                matched_map.insert(hash.clone(), info.clone());
+            }
+        }
+        if batches.len() > 1 {
+            progress::count_set(
+                i + 1,
+                batches.len(),
+                &format!("查询 Modrinth 文件索引 {}/{}", i + 1, batches.len()),
+            );
+        }
+    }
+
+    // 3. 逐条匹配本地模组：不在 Modrinth 中（哈希未命中）的直接跳过
+    let mut candidates: Vec<(LocalMod, String, String)> = Vec::new();
+    for m in local {
+        let Some(info) = matched_map.get(&m.hash) else {
+            report.skipped_not_on_modrinth += 1;
             continue;
         };
-        hashes.push(hash.clone());
-        by_hash.insert(hash, (e.path.clone(), e.file_name.clone(), !e.enabled));
-    }
-    if hashes.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // 批量反查已安装版本（官方 / MCIM 双源）
-    let map: Value = modrinth::version_files(&hashes)?;
-    let Some(map) = map.as_object() else {
-        return Ok(Vec::new());
-    };
-
-    let mut updates = Vec::new();
-    for (hash, info) in map {
         let project_id = info
             .get("project_id")
             .and_then(|v| v.as_str())
@@ -63,44 +129,63 @@ pub fn check(mods_dir: &Path, mc_version: &str, loader: &str) -> Result<Vec<ModU
             .unwrap_or("")
             .to_owned();
         if project_id.is_empty() {
+            report.skipped_not_on_modrinth += 1;
             continue;
         }
-        let Some((path, file_name, disabled)) = by_hash.get(hash) else {
-            continue;
-        };
+        report.matched += 1;
+        candidates.push((m, project_id, installed_version));
+    }
 
-        let candidates = match modrinth::compatible_versions(&project_id, mc_version, loader) {
-            Ok(list) => list,
-            Err(_) => continue,
-        };
-        let Some(latest) = candidates.first() else {
+    if candidates.is_empty() {
+        progress::stage(0.95, 1.0, "汇总更新结果");
+        return Ok(report);
+    }
+
+    // 4. 逐条查询项目的最新兼容版本；同一个项目只查询一次
+    let total = candidates.len();
+    progress::stage_counts(0.35, 0.95, "比对模组版本", total);
+    let mut latest_cache: std::collections::HashMap<String, Option<modrinth::ModVersion>> =
+        std::collections::HashMap::new();
+    let mut updates = Vec::new();
+    for (i, (m, project_id, installed_version)) in candidates.into_iter().enumerate() {
+        let detail = format!("比对 {}/{} · {}", i + 1, total, m.file_name);
+        let latest = latest_cache
+            .entry(project_id.clone())
+            .or_insert_with(|| {
+                modrinth::compatible_versions(&project_id, mc_version, loader)
+                    .ok()
+                    .and_then(|list| list.into_iter().next())
+            })
+            .clone();
+        progress::count_set(i + 1, total, &detail);
+
+        let Some(latest) = latest else {
             continue;
         };
-        if latest.version_number == installed_version {
+        if latest.version_number == installed_version || latest.id.is_empty() {
             continue;
         }
         // 只提示「更新」而不是降级：比较发布日期不可靠，这里按版本号不同即认为可更新
-        if latest.id.is_empty() {
-            continue;
-        }
         updates.push(ModUpdate {
-            path: path.clone(),
-            file_name: file_name.clone(),
+            path: m.path,
+            file_name: m.file_name,
             current_version: installed_version,
-            latest_version: latest.version_number.clone(),
-            latest_name: latest.name.clone(),
+            latest_version: latest.version_number,
+            latest_name: latest.name,
             project_id,
-            url: latest.download_url.clone(),
-            mirror_url: latest.mirror_url.clone(),
-            new_file_name: latest.file_name.clone(),
-            sha1: latest.sha1.clone(),
+            url: latest.download_url,
+            mirror_url: latest.mirror_url,
+            new_file_name: latest.file_name,
+            sha1: latest.sha1,
             size: latest.size,
-            disabled: *disabled,
+            disabled: m.disabled,
         });
     }
 
     updates.sort_by(|a, b| a.file_name.cmp(&b.file_name));
-    Ok(updates)
+    report.updates = updates;
+    progress::stage(0.95, 1.0, "汇总更新结果");
+    Ok(report)
 }
 
 /// 应用单个更新：下载新文件 → 删除旧文件（保留禁用状态）。

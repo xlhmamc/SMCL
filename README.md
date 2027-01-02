@@ -139,7 +139,7 @@ cargo build --release
 | 启动后行为（保留/隐藏/退出启动器） | ✅ | 隐藏使用 `ViewportCommand::Visible(false)`，游戏退出后恢复 |
 | 更新检查（启动器本体） | ⛔ | 配置项保留但无更新器；「启动时预取版本清单」控制下载页列表的预加载 |
 | **实例完整性检查 / 修复** | ✅ | 核对客户端 Jar、依赖库、原生库、资源索引与资源对象，缺失项一键补齐（参考 HMCL 的检查思路） |
-| **模组更新检查** | ✅ | 本地 jar 的 SHA1 → Modrinth 版本比对，逐条或批量更新，保留禁用状态 |
+| **模组更新检查** | ✅ | 本地 jar 的 SHA1 → Modrinth 版本比对，逐条或批量更新，保留禁用状态；不在 Modrinth 收录范围内的模组自动跳过并统计，检查过程显示阶段与百分比进度条 |
 | **存档管理** | ✅ | 解析 level.dat（内置最小 NBT 读取器）显示名称/模式/版本/最后游玩，支持单条与全部备份为 zip、删除 |
 | **崩溃诊断** | ✅ | 读取最新 crash-report / latest.log，按 13 类特征给出中文建议与证据行 |
 | **导出启动脚本** | ✅ | 用当前参数生成 `.sh`（755）或 `.bat`，便于脚本化启动 |
@@ -222,7 +222,7 @@ cargo build --release
 | 功能 | 实现要点 |
 | --- | --- |
 | 完整性检查 / 修复 | `services/integrity.rs`：沿 `inheritsFrom` 链核对客户端 Jar、`libraries`（含 natives classifiers）、资源索引与全部 objects；Jar/库做 SHA1 校验，资源对象只查存在性以保证速度。缺 URL 的条目单独记录为「不可修复」提示，不生成空请求。 |
-| 模组更新检查 | `services/updates.rs`：`POST /version_files` 批量反查已装版本 → `project/{id}/version` 取最新兼容版本 → 逐条/批量下载替换；禁用中的 jar 以 `.disabled` 保留状态。 |
+| 模组更新检查 | `services/updates.rs`：按本地模组逐条计算 SHA1 → 分批 `POST /version_files` 反查已装版本（未命中 Modrinth 的直接跳过并计数）→ `project/{id}/version` 取最新兼容版本（同项目缓存去重）→ 逐条/批量下载替换；禁用中的 jar 以 `.disabled` 保留状态；哈希、索引查询、版本比对阶段接入全局进度条。 |
 | 存档管理 | `services/nbt.rs` + `services/worlds.rs`：最小 NBT 读取器（gzip 自动识别）解析 `level.dat` 的 LevelName / GameType / LastPlayed / Version，读取 `icon.png`；备份用 zip 写入 `backups/<时间戳>_<目录>.zip`。 |
 | 崩溃诊断 | `services/crash.rs`：内置 13 条规则（内存不足、Java 过低、GL 驱动、重复模组、依赖缺失、核心文件被改、Fabric entrypoint 崩溃等），取最新报告尾部 2 MB 匹配并附证据行。 |
 | 导出启动脚本 | `services/script.rs`：把 `launch::build` 的结果写成带引号转义的脚本，Unix 附可执行位。 |
